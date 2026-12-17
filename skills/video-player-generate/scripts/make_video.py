@@ -4,9 +4,11 @@
   make_video.py scenes.json                  설정의 영상 폴더에 만든다
   make_video.py scenes.json --force          같은 이름이 있으면 덮어쓴다
   make_video.py scenes.json --folder DIR --output 이름.mp4 --size 1280x720 --speed 1.1 --device mps
+  make_video.py scenes.json --engine supertonic --voice M1   TTS 엔진·목소리를 고른다
 
 기본값은 보드 피스 설정($VIDEO_PLAYER_DATA/settings/modules/video-player/<key>)에서 읽는다.
 진행 상황은 stderr, 끝나면 결과 JSON 을 stdout 에 출력한다. 시스템 python3(3.9) 표준 라이브러리만 쓴다.
+내레이션은 문장마다 따로 합성해 이어 붙이므로 자막과 스크립트 타임라인의 문장 시각이 실제 음성과 맞는다.
 """
 
 import argparse
@@ -17,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import wave
 from pathlib import Path
 
 SKILL_NAME = "video-player-generate"
@@ -28,7 +31,18 @@ KEG_DIRS = ["/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin
 FPS = 30
 LEAD = 0.4  # 장면 시작 뒤 내레이션까지의 여유(초)
 TAIL = 0.8  # 내레이션 뒤 다음 장면까지의 여유(초)
+SENTENCE_GAP = 0.3  # 문장과 문장 사이 무음(초). 문장 앞뒤에 남기는 EDGE 와 합쳐 약 0.4초 쉰다
+EDGE = 0.05  # 문장 앞뒤 무음을 자르고 남기는 여유(초)
+# 앞 무음 자르기 → 뒤집어 다시 자르기(= 뒤 무음) → 원래 방향. -50dB 보다 작은 소리를 무음으로 본다.
+TRIM_FILTER = ("silenceremove=start_periods=1:start_threshold=-50dB:start_silence={0},areverse,"
+               "silenceremove=start_periods=1:start_threshold=-50dB:start_silence={0},areverse").format(EDGE)
 DEFAULT_BACKGROUND = "#1E2A44"
+TIMELINE_VERSION = 2  # crates/video-player/src/protocol.rs 의 TIMELINE_VERSION
+# crates/video-player/src/config.rs 의 TTS_ENGINES 와 같다. (이름, 진행 표시)
+TTS_ENGINES = [("melotts", "MeloTTS KR"), ("supertonic", "Supertonic 3"),
+               ("kokoro-ko", "Kokoro 한국어(Canora)"), ("qwen3", "Qwen3-TTS 0.6B(MLX)")]
+DEVICE_ENGINES = ("melotts", "kokoro-ko")  # ttsDevice(cpu|mps)를 쓰는 엔진
+VOICE = re.compile(r"^[A-Za-z0-9_.-]{0,64}$")
 COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
@@ -84,6 +98,33 @@ def parse_device(value):
     if value not in ("cpu", "mps"):
         raise Failure("TTS 장치는 cpu 또는 mps 여야 합니다: {}".format(value))
     return value
+
+
+def parse_engine(value):
+    names = [name for name, _ in TTS_ENGINES]
+    if value not in names:
+        raise Failure("TTS 엔진은 {} 중 하나여야 합니다: {}".format(", ".join(names), value))
+    return value
+
+
+def parse_voice(value):
+    if not VOICE.match(value or ""):
+        raise Failure("목소리 이름은 64자 이하의 영문·숫자·_·-·. 만 쓸 수 있습니다: {}".format(value))
+    return value or ""
+
+
+def engine_python(data, engine):
+    """엔진별 가상환경 python. melotts 는 1차 버전과 같은 $DATA/video-env/venv 를 쓴다."""
+    base = data / "video-env"
+    return (base if engine == "melotts" else base / engine) / "venv/bin/python"
+
+
+def engine_voices(engine):
+    """tts.py --list-voices(표준 라이브러리만 써서 시스템 python 으로 된다)."""
+    tts = Path(__file__).resolve().parent / "tts.py"
+    result = subprocess.run([sys.executable, str(tts), "--engine", engine, "--list-voices"],
+                            capture_output=True, text=True)
+    return [line.split("\t", 1)[0] for line in result.stdout.splitlines() if line.strip()]
 
 
 def setting_or_default(data, key, default, parser):
@@ -215,21 +256,6 @@ def output_name(value):
 # ---------- 자막·목차 ----------
 
 
-def split_sentences(text):
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?。…])\s+", text) if s.strip()]
-    pieces = []
-    for sentence in sentences:
-        # 긴 문장은 쉼표나 공백에서 나눠 자막 두 줄을 넘지 않게 한다.
-        while len(sentence) > 42:
-            cut = max(sentence.rfind(", ", 0, 36), sentence.rfind(" ", 0, 32))
-            if cut < 12:
-                break
-            pieces.append(sentence[: cut + 1].strip())
-            sentence = sentence[cut + 1 :].strip()
-        pieces.append(sentence)
-    return pieces
-
-
 def srt_time(seconds):
     millis = int(round(seconds * 1000))
     hours, millis = divmod(millis, 3600000)
@@ -238,16 +264,46 @@ def srt_time(seconds):
     return "{:02d}:{:02d}:{:02d},{:03d}".format(hours, minutes, secs, millis)
 
 
-def subtitle_cues(narration, start, length):
-    """내레이션 문장을 글자 수에 비례한 시간으로 나눈다(공백 제외)."""
-    sentences = split_sentences(narration)
-    weights = [max(1, len(re.sub(r"\s", "", s))) for s in sentences]
-    total = float(sum(weights))
-    cues, cursor = [], start
-    for sentence, weight in zip(sentences, weights):
-        end = cursor + length * weight / total
-        cues.append((cursor, end, sentence))
-        cursor = end
+def narration_sentences(narration):
+    """스크립트 타임라인 한 줄 = 내레이션 한 문장(`.`·`?`·`!` 로 끝나는 단위)."""
+    return [s.strip() for s in re.split(r"(?<=[.!?。…])\s+", narration) if s.strip()]
+
+
+def split_long(sentence):
+    """긴 문장은 쉼표나 공백에서 나눠 자막 두 줄을 넘지 않게 한다."""
+    pieces = []
+    while len(sentence) > 42:
+        cut = max(sentence.rfind(", ", 0, 36), sentence.rfind(" ", 0, 32))
+        if cut < 12:
+            break
+        pieces.append(sentence[: cut + 1].strip())
+        sentence = sentence[cut + 1 :].strip()
+    pieces.append(sentence)
+    return pieces
+
+
+def sentence_starts(lengths, lead):
+    """문장 음성 길이로 각 문장의 장면 안 시작 시각을 낸다(문장 사이 SENTENCE_GAP)."""
+    starts, cursor = [], lead
+    for length in lengths:
+        starts.append(cursor)
+        cursor += length + SENTENCE_GAP
+    return starts
+
+
+def subtitle_cues(sentences, starts, voice_end):
+    """문장마다 실제 시작 시각부터 다음 문장 시작까지 자막을 띄운다.
+    자막 두 줄을 넘는 문장은 조각의 글자 수에 비례해 그 문장 구간을 나눈다(첫 조각 = 문장 시작)."""
+    cues = []
+    for index, (sentence, start) in enumerate(zip(sentences, starts)):
+        end = starts[index + 1] if index + 1 < len(starts) else voice_end
+        pieces = split_long(sentence)
+        weights = [max(1, len(re.sub(r"\s", "", p))) for p in pieces]
+        total, cursor = float(sum(weights)), start
+        for piece, weight in zip(pieces, weights):
+            stop = cursor + (end - start) * weight / total
+            cues.append((cursor, stop, piece))
+            cursor = stop
     return cues
 
 
@@ -268,6 +324,16 @@ def table_of_contents(scenes, durations):
         previous = section
         cursor += length
     return chapters
+
+
+def script_timeline(scene_script, durations):
+    """스크립트 타임라인: 문장마다 영상 전체 기준 시작 시각(초, 소수 3자리)과 문장. 자막 시작과 같다."""
+    script, offset = [], 0.0
+    for lines, length in zip(scene_script, durations):
+        for start, sentence in lines:
+            script.append({"time": round(offset + start, 3), "text": sentence})
+        offset += length
+    return script
 
 
 def metadata_value(text):
@@ -294,40 +360,87 @@ def title_size(text, width, base):
     return int(max(24, min(base, width * 0.88 / max(1.0, text_width(text)))))
 
 
-def synthesize(scenes, work, data, speed, device, ffmpeg):
+def wav_length(path, ffprobe):
+    """WAV 길이(초). 표준 WAV 가 아니면 ffprobe 로 잰다."""
+    try:
+        with wave.open(str(path), "rb") as handle:
+            return handle.getnframes() / float(handle.getframerate())
+    except (wave.Error, EOFError, OSError):
+        return duration_of(ffprobe, path)
+
+
+def synthesize(scenes, work, data, tts_options, ffmpeg, ffprobe):
+    """문장마다 따로 합성하고 장면마다 문장 사이에 SENTENCE_GAP 무음을 넣어 잇는다.
+    장면마다 (음성 파일, 문장 목록, 문장별 길이)."""
+    engine, voice, speed, device = tts_options
+    label = dict(TTS_ENGINES)[engine]
     tts = Path(__file__).resolve().parent / "tts.py"
-    python = data / "video-env/venv/bin/python"
+    python = engine_python(data, engine)
     stub = os.environ.get("VIDEO_PLAYER_TTS_STUB") == "1"
     if not os.access(str(python), os.X_OK):
         if not stub:
             raise Failure(
-                "MeloTTS 가상환경이 없습니다({}). 설정 화면의 '환경 세팅'을 누르거나 "
-                "`setup-env.sh` 를 실행한 뒤 다시 시도하세요.".format(python)
+                "{} 엔진 가상환경이 없습니다({}). 설정 화면의 '환경 세팅'을 누르거나 "
+                "`setup-env.sh --engine {}` 를 실행한 뒤 다시 시도하세요.".format(engine, python, engine)
             )
         python = Path(sys.executable)
-    jobs = [{"text": s["narration"], "out": str(work / "voice_{:02d}.wav".format(s["index"]))} for s in scenes]
+    jobs, plan = [], []
+    for scene in scenes:
+        sentences = narration_sentences(scene["narration"])
+        files = []
+        for number, sentence in enumerate(sentences, 1):
+            out = work / "voice_{:02d}_{:02d}.wav".format(scene["index"], number)
+            jobs.append({"text": sentence, "out": str(out)})
+            files.append(out)
+        plan.append((scene, sentences, files))
     jobs_file = work / "tts-jobs.json"
     jobs_file.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
-    log("[1/4] 내레이션 합성: {}개 장면({}, 속도 {}, 장치 {})".format(
-        len(jobs), "테스트용 대체 음성" if stub else "MeloTTS KR", speed, device))
-    env = dict(os.environ, FFMPEG=ffmpeg)
-    result = subprocess.run(
-        [str(python), str(tts), "--jobs", str(jobs_file), "--speed", str(speed), "--device", device],
-        stdout=sys.stderr, env=env,
-    )
+    log("[1/4] 내레이션 합성: {}개 장면, {}개 문장(엔진 {}{}{}, 속도 {}{})".format(
+        len(scenes), len(jobs), engine, " — 테스트용 대체 음성" if stub else " — " + label,
+        ", 목소리 " + voice if voice else "", speed, ", 장치 " + device if engine in DEVICE_ENGINES else ""))
+    command = [str(python), str(tts), "--engine", engine, "--jobs", str(jobs_file), "--speed", str(speed),
+               "--device", device]
+    if voice:
+        command += ["--voice", voice]
+    result = subprocess.run(command, stdout=sys.stderr, env=dict(os.environ, FFMPEG=ffmpeg))
     if result.returncode != 0:
-        raise Failure("내레이션 합성 실패(종료 코드 {}). 위 출력을 확인하세요.".format(result.returncode))
-    return [Path(job["out"]) for job in jobs]
+        raise Failure("내레이션 합성 실패({} 엔진, 종료 코드 {}). 위 출력을 확인하세요.".format(engine, result.returncode))
+
+    voices = []
+    for scene, sentences, files in plan:
+        # 엔진마다 문장 앞뒤 무음 길이가 다르다(0.1~0.7초). 잘라서 문장 시작 = 실제 말 시작에 맞춘다.
+        trimmed = []
+        for path in files:
+            out = path.with_suffix(".trim.wav")
+            run([ffmpeg, "-hide_banner", "-y", "-nostdin", "-i", str(path), "-af", TRIM_FILTER,
+                 "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(out)], "문장 무음 자르기({})".format(path.name))
+            # 무음뿐인 결과(엔진 오류 등)는 원본을 쓴다.
+            trimmed.append(out if wav_length(out, ffprobe) > 0.05 else path)
+        files = trimmed
+        lengths = [wav_length(f, ffprobe) for f in files]
+        voice_file = work / "voice_{:02d}.wav".format(scene["index"])
+        inputs, graph = [], []
+        for number, path in enumerate(files):
+            inputs += ["-i", str(path)]
+            pad = ",apad=pad_dur={}".format(SENTENCE_GAP) if number + 1 < len(files) else ""
+            graph.append("[{}:a]aresample=48000,aformat=sample_fmts=s16:channel_layouts=mono{}[s{}]".format(
+                number, pad, number))
+        graph.append("{}concat=n={}:v=0:a=1[a]".format("".join("[s{}]".format(n) for n in range(len(files))), len(files)))
+        run([ffmpeg, "-hide_banner", "-y", "-nostdin"] + inputs +
+            ["-filter_complex", ";".join(graph), "-map", "[a]", "-c:a", "pcm_s16le", str(voice_file)],
+            "장면 {} 음성 잇기".format(scene["index"]))
+        voices.append((voice_file, sentences, lengths))
+    return voices
 
 
-def render_scene(ffmpeg, scene, voice, voice_length, work, size, total):
+def render_scene(ffmpeg, scene, voice, voice_length, cues, work, size, total):
     width, height = size
     length = LEAD + voice_length + TAIL
     index = scene["index"]
     title_file = work / "title_{:02d}.txt".format(index)
     title_file.write_text(scene["heading"], encoding="utf-8")
     srt = work / "scene_{:02d}.srt".format(index)
-    write_srt(srt, subtitle_cues(scene["narration"], LEAD, voice_length))
+    write_srt(srt, cues)
     clip = work / "clip_{:02d}.mp4".format(index)
 
     short = min(width, height)
@@ -397,6 +510,17 @@ def make_video(args):
     size = parse_size(args.size) if args.size else setting_or_default(data, "videoSize", "1920x1080", parse_size)
     speed = parse_speed(args.speed) if args.speed else setting_or_default(data, "ttsSpeed", "1.0", parse_speed)
     device = parse_device(args.device) if args.device else setting_or_default(data, "ttsDevice", "cpu", parse_device)
+    engine = parse_engine(args.engine) if args.engine else setting_or_default(data, "ttsEngine", "melotts", parse_engine)
+    if args.voice is not None:
+        voice = parse_voice(args.voice)
+    elif args.engine and args.engine != (read_setting(data, "ttsEngine") or "melotts"):
+        voice = ""  # 설정과 다른 엔진을 고르면 설정 목소리는 그 엔진 것이 아니므로 기본 목소리
+    else:
+        voice = setting_or_default(data, "ttsVoice", "", parse_voice)
+        if voice and voice.lower() not in [v.lower() for v in engine_voices(engine)]:
+            log("[설정] ttsVoice '{}' 는 {} 엔진 목소리가 아니어서 기본 목소리를 씁니다.".format(voice, engine))
+            voice = ""
+    tts_options = (engine, voice, speed, device)
     name = output_name(args.output or spec.get("output") or scenes_path.stem)
     title = str(spec.get("title") or Path(name).stem)
 
@@ -409,17 +533,24 @@ def make_video(args):
     if target.is_dir():
         raise Failure("같은 이름의 폴더가 있습니다: {}".format(target))
     ffmpeg, ffprobe = find_tools()
-    log("데이터 폴더: {}\nffmpeg: {}\n출력: {} ({}x{})".format(data, ffmpeg, target, size[0], size[1]))
+    log("데이터 폴더: {}\nffmpeg: {}\nTTS 엔진: {}{}\n출력: {} ({}x{})".format(
+        data, ffmpeg, engine, " (목소리 {})".format(voice) if voice else "", target, size[0], size[1]))
 
     work = Path(tempfile.mkdtemp(prefix="video-player-generate-"))
     part = target.with_name(".{}.part.mp4".format(target.name))
     timeline_part = target.with_name(".{}.timeline.json.part".format(target.name))
     try:
-        voices = synthesize(scenes, work, data, speed, device, ffmpeg)
-        voice_lengths = [duration_of(ffprobe, v) for v in voices]
-        clips = [render_scene(ffmpeg, s, v, l, work, size, len(scenes)) for s, v, l in zip(scenes, voices, voice_lengths)]
+        voices = synthesize(scenes, work, data, tts_options, ffmpeg, ffprobe)
+        clips, scene_script = [], []
+        for scene, (voice_file, sentences, lengths) in zip(scenes, voices):
+            voice_length = duration_of(ffprobe, voice_file)
+            starts = sentence_starts(lengths, LEAD)
+            cues = subtitle_cues(sentences, starts, LEAD + voice_length)
+            clips.append(render_scene(ffmpeg, scene, voice_file, voice_length, cues, work, size, len(scenes)))
+            scene_script.append(list(zip(starts, sentences)))
         durations = [duration_of(ffprobe, c) for c in clips]
         chapters = table_of_contents(scenes, durations)
+        script = script_timeline(scene_script, durations)
 
         log("[3/4] 장면 잇기와 목차(챕터) 넣기")
         concat = work / "concat.txt"
@@ -432,7 +563,9 @@ def make_video(args):
              "-c", "copy", "-movflags", "+faststart", "-f", "mp4", str(part)], "영상 합치기")
 
         log("[4/4] 타임라인 쓰기와 영상 옮기기")
-        timeline_doc = {"version": 1, "chapters": [{"time": c["time"], "title": c["title"]} for c in chapters]}
+        timeline_doc = {"version": TIMELINE_VERSION,
+                        "chapters": [{"time": c["time"], "title": c["title"]} for c in chapters],
+                        "script": script}
         timeline_part.write_text(json.dumps(timeline_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.replace(str(timeline_part), str(timeline))
         os.replace(str(part), str(target))
@@ -452,7 +585,10 @@ def make_video(args):
         "timeline": str(timeline),
         "duration": round(total, 3),
         "size": "{}x{}".format(*size),
+        "engine": engine,
+        "voice": voice,
         "chapters": timeline_doc["chapters"],
+        "script": script,
     }
 
 
@@ -463,7 +599,11 @@ def main():
     parser.add_argument("--output", help="출력 파일 이름(기본: 장면 JSON 의 output, 없으면 JSON 파일 이름)")
     parser.add_argument("--size", help="가로x세로(기본: 설정 videoSize, 없으면 1920x1080)")
     parser.add_argument("--speed", help="TTS 속도 0.5~2.0(기본: 설정 ttsSpeed, 없으면 1.0)")
-    parser.add_argument("--device", help="TTS 장치 cpu|mps(기본: 설정 ttsDevice, 없으면 cpu)")
+    parser.add_argument("--device", help="TTS 장치 cpu|mps(기본: 설정 ttsDevice, 없으면 cpu). melotts·kokoro-ko 만 씀")
+    parser.add_argument("--engine", help="TTS 엔진 {}(기본: 설정 ttsEngine, 없으면 melotts)".format(
+        "|".join(name for name, _ in TTS_ENGINES)))
+    parser.add_argument("--voice", help="목소리 이름(기본: 설정 ttsVoice, 비우면 엔진 기본 목소리). "
+                        "목록: <엔진 python> tts.py --engine <이름> --list-voices")
     parser.add_argument("--force", action="store_true", help="같은 이름의 영상·타임라인을 덮어쓴다")
     parser.add_argument("--keep-work", action="store_true", help="중간 파일(음성·장면 클립·자막)을 남긴다")
     args = parser.parse_args()
