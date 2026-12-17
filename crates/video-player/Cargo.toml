@@ -1,6 +1,6 @@
 [package]
 name = "video-player"
-version = "0.0.5"
+version = "0.0.6"
 description = "Video Player 기능 라이브러리: 영상 목록, 원격 목록, 설정, 공유 서버와의 약속(AppKit 비의존)"
 edition.workspace = true
 publish.workspace = true
