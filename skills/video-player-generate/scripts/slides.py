@@ -304,6 +304,7 @@ h1{font-size:calc(var(--hfit,1)*7vmin);font-weight:700;line-height:1.2;white-spa
 .sub{margin-top:1.2vh;font-size:3.4vmin;color:var(--muted)}
 .body{position:absolute;left:5vw;right:5vw;top:calc(10vh + var(--headh));bottom:20vh;display:flex;gap:4vw;align-items:stretch;
  font-size:calc(var(--fit,1)*4.6vmin)}
+.body{--codearea:90vw}.body.split{--codearea:49vw}
 .main{flex:1 1 0;min-width:0;display:flex;flex-direction:column;justify-content:center;overflow:hidden}
 .side{flex:0 0 42%;display:flex;flex-direction:column;justify-content:center;align-items:center;min-height:0}
 .side img,.only img{max-width:100%;max-height:100%;object-fit:contain;border-radius:1.2vmin;box-shadow:0 1.5vmin 4vmin rgba(0,0,0,.28)}
@@ -327,7 +328,7 @@ code{font-family:"SF Mono",Menlo,monospace;font-size:.88em;background:var(--pane
 pre{font-family:"SF Mono",Menlo,monospace;font-size:.74em;line-height:1.5;padding:.8em 0;color:#E6EAF2;overflow:hidden}
 pre .ln{display:block;padding:0 1.2em;white-space:pre}
 pre .ln i{display:inline-block;width:2.4em;color:rgba(255,255,255,.3);font-style:normal;text-align:right;margin-right:1.2em;user-select:none}
-pre .ln.current{background:color-mix(in srgb, var(--accent) 26%, transparent);box-shadow:inset .25em 0 0 var(--accent)}
+pre .ln.current{color:#FFFFFF;background:color-mix(in srgb, var(--accent) 26%, transparent);box-shadow:inset .25em 0 0 var(--accent)}
 pre .ln.dim{opacity:.4}
 blockquote{border-left:.5vmin solid var(--accent);padding-left:3vw;font-size:1.3em;line-height:1.45;font-weight:600}
 .cite{margin-top:1em;padding-left:3vw;font-size:.7em;color:var(--muted)}
@@ -344,23 +345,28 @@ tr.current td{background:color-mix(in srgb, var(--accent) 18%, transparent);font
 @media (orientation:portrait){
  .top{top:3vh}.head{top:8vh}h1{white-space:normal}
  .body{flex-direction:column-reverse;top:calc(8vh + var(--headh));bottom:17vh;font-size:calc(var(--fit,1)*5vmin)}
- .side{flex:0 0 38%;margin-bottom:2vh}
+ .side{flex:0 0 38%;margin-bottom:2vh}.body.split{--codearea:90vw}
  .cover h1{font-size:calc(var(--hfit,1)*10vmin)}
 }
 """
 
 FIT = """
 <script>
-(function(){
+// 글꼴(SF Mono 등)이 늦게 적용되면 폭이 달라지므로 글꼴 준비 뒤에 다시 맞춘다.
+function pieceFit(){
+  document.documentElement.style.setProperty('--hfit',1);document.documentElement.style.setProperty('--fit',1);
   var head=document.querySelector('.head'), h1=document.querySelector('h1'), body=document.querySelector('.body');
   if(h1){var s=1;while(h1.scrollWidth>h1.clientWidth+1&&s>0.45){s-=0.03;document.documentElement.style.setProperty('--hfit',s);}}
   if(head){document.documentElement.style.setProperty('--headh',(head.offsetHeight+window.innerHeight*0.035)+'px');}
   if(body){var main=body.querySelector('.main')||body, f=1;
-    var inner=[].slice.call(body.querySelectorAll('pre,table,.custom'));
+    var inner=[].slice.call(body.querySelectorAll('pre,pre .ln,table,.custom'));
     function over(){return main.scrollHeight>main.clientHeight+1||main.scrollWidth>main.clientWidth+1||body.scrollHeight>body.clientHeight+1
       ||inner.some(function(e){return e.scrollWidth>e.clientWidth+1;});}
     while(over()&&f>0.4){f-=0.03;document.documentElement.style.setProperty('--fit',f);}}
-})();
+}
+pieceFit();
+if(document.fonts){document.fonts.ready.then(pieceFit);}
+window.addEventListener('load',pieceFit);
 </script>
 """
 
@@ -398,7 +404,10 @@ def body_markup(scene, layout, state):
         if code["title"] or code["lang"]:
             bar = '<div class="codebar"><span>{}</span><span>{}</span></div>'.format(
                 html.escape(code["title"] or ""), html.escape(code["lang"] or ""))
-        return '<div class="codebox">{}<pre>{}</pre></div>'.format(bar, "".join(lines))
+        # 고정폭 글자 폭(약 0.61em)으로 가장 긴 줄이 상자에 들어가는 크기를 정한다(줄번호·여백 약 6em).
+        longest = max(len(line) for line in code["lines"]) * 0.61 + 6.5
+        return '<div class="codebox">{}<pre style="font-size:min(.74em, calc(var(--codearea) / {:.2f}))">{}</pre></div>'.format(
+            bar, longest, "".join(lines))
     if kind == "quote":
         cite = '<div class="cite">— {}</div>'.format(inline(layout["cite"])) if layout["cite"] else ""
         return "<blockquote>{}</blockquote>{}".format(inline(layout["quote"]), cite)
@@ -432,13 +441,15 @@ def slide_html(deck, scene, layout, state, total):
         content = '<div class="cover">{}<h1>{}</h1>{}<div class="rule"></div></div>'.format(
             kicker, html.escape(scene["heading"]), subtitle)
     else:
+        split = False
         if body and image:
             inner = '<div class="main">{}</div><div class="side">{}{}</div>'.format(body, image, caption)
+            split = True
         elif image:
             inner = '<div class="only">{}{}</div>'.format(image, caption)
         else:
             inner = '<div class="main">{}</div>'.format(body)
-        content = '<div class="head"><h1>{}</h1>{}</div><div class="body">{}</div>'.format(
-            html.escape(scene["heading"]), subtitle, inner)
+        content = '<div class="head"><h1>{}</h1>{}</div><div class="body{}">{}</div>'.format(
+            html.escape(scene["heading"]), subtitle, " split" if split else "", inner)
     return ('<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>:root{{{}}}{}{}</style></head>'
             '<body>{}{}{}{}</body></html>').format(variables, CSS, deck["css"], top, content, progress, FIT)
