@@ -1,24 +1,42 @@
 <!doctype html>
-<html lang="en">
+<html lang="ko">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; media-src blob:; base-uri 'none'; form-action 'none'">
   <title>Video Player</title>
-  <style>
-    html, body { height: 100%; margin: 0; }
-    body {
-      display: grid;
-      place-items: center;
-      font: 600 28px -apple-system, system-ui, sans-serif;
-      background: Canvas;
-      color: CanvasText;
-    }
-    h1 { margin: 0; font: inherit; }
-  </style>
+  <link rel="stylesheet" href="player.css">
+  <script src="player.js" defer></script>
 </head>
 <body>
-  <h1>Video Player</h1>
+  <main class="player">
+    <header class="toolbar">
+      <div class="heading">
+        <h1>Video Player</h1>
+        <p id="folder-name" class="muted">폴더를 선택하지 않음</p>
+      </div>
+      <div class="actions">
+        <label class="button" for="pick-folder">폴더 선택</label>
+        <label class="button secondary" for="pick-files">파일 선택</label>
+        <input id="pick-folder" type="file" webkitdirectory multiple hidden>
+        <input id="pick-files" type="file" accept="video/mp4,video/quicktime,video/x-m4v,.mp4,.m4v,.mov" multiple hidden>
+      </div>
+    </header>
+
+    <section class="stage">
+      <video id="video" controls playsinline preload="metadata" hidden></video>
+      <div id="placeholder" class="placeholder">
+        <p class="title">Video Player</p>
+        <p id="hint" class="muted">영상이 있는 폴더를 선택하세요</p>
+      </div>
+    </section>
+
+    <section class="library" aria-labelledby="library-title">
+      <h2 id="library-title">영상 <span id="count" class="muted"></span></h2>
+      <ol id="videos" class="videos"></ol>
+      <p class="note muted">선택한 폴더는 이 화면을 닫으면 다시 선택해야 합니다.</p>
+    </section>
+  </main>
 </body>
 </html>

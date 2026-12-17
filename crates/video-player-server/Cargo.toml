@@ -1,0 +1,9 @@
+[package]
+name = "video-player-server"
+version = "0.0.3"
+description = "Video Player 공유 서버(백그라운드): 라이브러리 HTTP API, 영상 스트리밍, tailscale serve 연결, 호스트 플랫폼 기능"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+video-player = { path = "../video-player" }

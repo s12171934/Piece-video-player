@@ -2,17 +2,32 @@
   "schemaVersion": 1,
   "id": "video-player",
   "title": "Video Player",
-  "version": "0.0.1",
-  "entryPoint": "src/lib.rs",
+  "version": "0.0.3",
+  "entryPoint": "crates/video-player/src/lib.rs",
   "runtimeRelease": {
     "asset": "piece-runtime.dylib"
   },
   "runtimeBuild": {
-    "manifestPath": "Cargo.toml"
+    "manifestPath": "crates/peace-piece-runtime/Cargo.toml"
   },
+  "runtimeSettings": true,
+  "runtimeBackground": true,
   "ios": {
     "web": {
-      "entryPoint": "web/index.html"
+      "entryPoint": "web/index.html",
+      "settings": [
+        {
+          "key": "autoplayNext",
+          "title": "다음 영상 자동 재생",
+          "defaultValue": true
+        }
+      ]
+    }
+  },
+  "presentation": {
+    "sidebar": {
+      "icon": "play.rectangle",
+      "visibleByDefault": true
     }
   }
 }
