@@ -21,6 +21,9 @@
           "title": "다음 영상 자동 재생",
           "defaultValue": true
         }
+      ],
+      "network": [
+        "https://*.ts.net"
       ]
     }
   },
