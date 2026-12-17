@@ -1,0 +1,58 @@
+# 피스 저장소의 .github/workflows/piece-release.yml 로 복사해 쓴다.
+# piece.json 의 version 과 같은 태그(v0.0.5)를 push 하면 Apple Silicon 용 런타임을 빌드해
+# runtimeRelease.asset 이름으로 같은 태그의 GitHub 릴리스에 올린다. 보드는 이 파일을 내려받아 설치한다.
+name: Piece release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read piece.json
+        id: piece
+        run: |
+          version=$(jq -r '.version // empty' piece.json)
+          asset=$(jq -r '.runtimeRelease.asset // empty' piece.json)
+          manifest=$(jq -r '.runtimeBuild.manifestPath // "Cargo.toml"' piece.json)
+          [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "::error::태그 $GITHUB_REF_NAME 가 piece.json 의 version(v$version)과 다릅니다."; exit 1; }
+          [[ "$asset" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.dylib$ ]] || { echo "::error::piece.json 의 runtimeRelease.asset 은 .dylib 파일 이름이어야 합니다."; exit 1; }
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+
+      - name: Build runtime
+        env:
+          ASSET: ${{ steps.piece.outputs.asset }}
+          MANIFEST: ${{ steps.piece.outputs.manifest }}
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --locked --lib --release --target aarch64-apple-darwin \
+            --manifest-path "$MANIFEST" --message-format=json-render-diagnostics > build.jsonl
+          library=$(jq -r 'select(.reason == "compiler-artifact" and (.target.crate_types | index("cdylib")))
+                           | .filenames[] | select(endswith(".dylib"))' build.jsonl | tail -n 1)
+          [[ -f "$library" ]] || { echo "::error::cdylib 빌드 결과를 찾을 수 없습니다."; exit 1; }
+          cp "$library" "$ASSET"
+          codesign --force --sign - --timestamp=none "$ASSET"
+          for symbol in version id start view stop; do
+            nm -gU "$ASSET" | grep -q " _peace_piece_runtime_$symbol\$" || { echo "::error::_peace_piece_runtime_$symbol 이 없습니다."; exit 1; }
+          done
+
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ steps.piece.outputs.asset }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$ASSET" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          fi

@@ -1,0 +1,13 @@
+[package]
+name = "video-player-piece-runtime"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSControl", "NSLayoutAnchor", "NSLayoutConstraint", "NSResponder", "NSText", "NSTextField", "NSView"] }
