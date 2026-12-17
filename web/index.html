@@ -4,39 +4,94 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; media-src blob:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src https:; media-src blob: https:; base-uri 'none'; form-action 'none'">
   <title>Video Player</title>
   <link rel="stylesheet" href="player.css">
   <script src="player.js" defer></script>
 </head>
 <body>
-  <main class="player">
+  <main class="app">
     <header class="toolbar">
       <div class="heading">
         <h1>Video Player</h1>
-        <p id="folder-name" class="muted">폴더를 선택하지 않음</p>
+        <p id="source-label" class="muted">연결 안 됨</p>
       </div>
+      <div class="segmented" role="group" aria-label="영상 위치">
+        <button type="button" id="source-remote" data-source="remote" aria-pressed="true">원격 서버</button>
+        <button type="button" id="source-local" data-source="local" aria-pressed="false">이 기기</button>
+      </div>
+    </header>
+
+    <section id="remote-panel" class="source-panel" aria-label="원격 서버">
+      <form id="server-form" class="server-form" novalidate>
+        <input id="server-input" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+               placeholder="https://기기.테일넷.ts.net:포트" aria-label="서버 주소">
+        <button type="submit" class="button" id="connect">연결</button>
+      </form>
+      <p class="note muted">Mac 보드의 Video Player 설정에 나오는 공유 주소를 입력하세요. iPhone 에서 Tailscale 이 연결돼 있어야 합니다.</p>
+    </section>
+
+    <section id="local-panel" class="source-panel" aria-label="이 기기" hidden>
       <div class="actions">
         <label class="button" for="pick-folder">폴더 선택</label>
         <label class="button secondary" for="pick-files">파일 선택</label>
         <input id="pick-folder" type="file" webkitdirectory multiple hidden>
-        <input id="pick-files" type="file" accept="video/mp4,video/quicktime,video/x-m4v,.mp4,.m4v,.mov" multiple hidden>
+        <input id="pick-files" type="file" accept="video/mp4,video/quicktime,video/x-m4v,.mp4,.m4v,.mov,.json,application/json" multiple hidden>
       </div>
-    </header>
+      <p class="note muted">고른 폴더에 <code>파일 이름.timeline.json</code> 이 있으면 타임라인으로 씁니다. 이름 변경·삭제·폴더·재생목록은 원격 서버에서만 쓸 수 있습니다. 이 화면을 닫으면 다시 선택해야 합니다.</p>
+    </section>
 
-    <section class="stage">
-      <video id="video" controls playsinline preload="metadata" hidden></video>
-      <div id="placeholder" class="placeholder">
-        <p class="title">Video Player</p>
-        <p id="hint" class="muted">영상이 있는 폴더를 선택하세요</p>
+    <p id="status" class="status" role="status" aria-live="polite" hidden></p>
+
+    <section class="stage-column">
+      <div class="stage">
+        <video id="video" controls playsinline preload="metadata" hidden></video>
+        <div id="placeholder" class="placeholder">
+          <p class="title">Video Player</p>
+          <p id="hint" class="muted">Mac 의 공유 주소를 입력하세요</p>
+        </div>
       </div>
+
+      <div class="now-playing">
+        <p id="now-title" class="now-title" hidden></p>
+        <button type="button" id="pip" class="button secondary small" hidden disabled>PiP</button>
+      </div>
+
+      <section id="timeline-section" class="timeline" aria-labelledby="timeline-title" hidden>
+        <h2 id="timeline-title">타임라인</h2>
+        <ol id="chapters" class="chapters"></ol>
+        <p id="no-chapters" class="note muted" hidden>이 영상에는 타임라인이 없습니다.</p>
+      </section>
     </section>
 
     <section class="library" aria-labelledby="library-title">
-      <h2 id="library-title">영상 <span id="count" class="muted"></span></h2>
+      <div class="library-head">
+        <h2 id="library-title">영상 <span id="count" class="muted"></span></h2>
+        <span id="autoplay-state" class="muted small-text"></span>
+      </div>
+      <input id="search" class="search" type="search" placeholder="이름·폴더 검색" aria-label="영상 검색" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div class="library-tools">
+        <select id="playlist" aria-label="재생목록"></select>
+        <button type="button" id="refresh" class="button secondary small">새로 고침</button>
+      </div>
+      <div id="manage-tools" class="library-tools wrap">
+        <button type="button" id="new-folder" class="button secondary small">새 폴더</button>
+        <button type="button" id="new-playlist" class="button secondary small">새 재생목록</button>
+        <button type="button" id="delete-playlist" class="button secondary small danger" hidden>재생목록 삭제</button>
+      </div>
+      <p id="manage-note" class="note muted" hidden>이 기기 소스에서는 이름 변경·삭제·폴더·재생목록을 쓸 수 없습니다. 원격 서버로 연결하세요.</p>
       <ol id="videos" class="videos"></ol>
-      <p class="note muted">선택한 폴더는 이 화면을 닫으면 다시 선택해야 합니다.</p>
+      <p id="empty" class="note muted" hidden></p>
     </section>
   </main>
+
+  <dialog id="sheet" class="sheet" aria-labelledby="sheet-title">
+    <form id="sheet-form" class="sheet-body" novalidate>
+      <h2 id="sheet-title"></h2>
+      <div id="sheet-content"></div>
+      <p id="sheet-error" class="sheet-error" role="alert" hidden></p>
+      <div id="sheet-actions" class="sheet-actions"></div>
+    </form>
+  </dialog>
 </body>
 </html>
