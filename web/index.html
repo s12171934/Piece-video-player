@@ -58,9 +58,15 @@
       </div>
 
       <section id="timeline-section" class="timeline" aria-labelledby="timeline-title" hidden>
-        <h2 id="timeline-title">타임라인</h2>
-        <ol id="chapters" class="chapters"></ol>
-        <p id="no-chapters" class="note muted" hidden>이 영상에는 타임라인이 없습니다.</p>
+        <div class="timeline-head">
+          <h2 id="timeline-title">타임라인</h2>
+          <div id="timeline-tabs" class="segmented compact" role="group" aria-label="타임라인 종류">
+            <button type="button" id="tab-chapters" data-timeline-tab="chapters" aria-pressed="true" aria-controls="chapters">목차</button>
+            <button type="button" id="tab-script" data-timeline-tab="script" aria-pressed="false" aria-controls="script">스크립트</button>
+          </div>
+        </div>
+        <ol id="chapters" class="chapters" aria-label="목차"></ol>
+        <ol id="script" class="chapters script" aria-label="스크립트" hidden></ol>
       </section>
     </section>
 

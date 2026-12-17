@@ -5,6 +5,8 @@ const VIDEO_EXTENSIONS = ["mp4", "m4v", "mov"];
 const TIMELINE_SUFFIX = ".timeline.json";
 const MAX_VIDEOS = 2000;
 const REQUEST_TIMEOUT_MS = 15000;
+// 사용자가 스크립트 목록을 직접 움직인 뒤 이 시간 동안은 현재 문장으로 자동 스크롤하지 않는다.
+const SCRIPT_SCROLL_PAUSE_MS = 4000;
 
 // 원격 API 경로는 crates/video-player/src/protocol.rs 와 같아야 한다.
 const API = {
@@ -20,7 +22,10 @@ const API = {
 const STORAGE = {
   source: "videoPlayer.source",
   server: "videoPlayer.server",
+  timelineTab: "videoPlayer.timelineTab",
 };
+
+const TIMELINE_TABS = ["chapters", "script"];
 
 const $ = (id) => document.getElementById(id);
 const video = $("video");
@@ -35,7 +40,8 @@ const nowTitle = $("now-title");
 const pipButton = $("pip");
 const timelineSection = $("timeline-section");
 const chapterList = $("chapters");
-const noChapters = $("no-chapters");
+const scriptList = $("script");
+const timelineTabs = $("timeline-tabs");
 const list = $("videos");
 const count = $("count");
 const empty = $("empty");
@@ -63,6 +69,9 @@ const state = {
   query: "",
   current: null,
   chapter: -1,
+  scriptLine: -1,
+  timelineTab: "chapters",
+  scriptScrollPausedUntil: 0,
   busy: false,
   objectUrl: null,
   pendingSeek: null,
@@ -180,6 +189,15 @@ function parseChapters(value) {
     .sort((a, b) => a.time - b.time);
 }
 
+// protocol.rs 의 ScriptLine{time, text}. 빈 문장은 버린다.
+function parseScript(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((line) => line && Number.isFinite(line.time) && line.time >= 0 && typeof line.text === "string" && line.text.trim())
+    .map((line) => ({ time: line.time, text: line.text.trim() }))
+    .sort((a, b) => a.time - b.time);
+}
+
 function parseLibrary(data) {
   if (!data || !Array.isArray(data.videos)) throw new Error("서버 응답 형식이 올바르지 않습니다");
   const videos = data.videos
@@ -189,6 +207,7 @@ function parseLibrary(data) {
       size: Number(v.size) || 0,
       modified: Number(v.modified) || 0,
       timeline: parseChapters(v.timeline),
+      script: parseScript(v.script),
     }))
     .sort((a, b) => compareNames(a.name, b.name));
   const folders = (Array.isArray(data.folders) ? data.folders : [])
@@ -367,7 +386,7 @@ function chooseLocal(files, fromFolder) {
     else if (hasVideoExtension(name) && videoFiles.size < MAX_VIDEOS) videoFiles.set(name, file);
   }
   const videos = [...videoFiles.entries()]
-    .map(([name, file]) => ({ name, size: file.size, modified: Math.floor(file.lastModified / 1000), timeline: [] }))
+    .map(([name, file]) => ({ name, size: file.size, modified: Math.floor(file.lastModified / 1000), timeline: [], script: [] }))
     .sort((a, b) => compareNames(a.name, b.name));
   const folders = [...new Set(videos.map((v) => folderOf(v.name)).filter(Boolean))].sort(compareNames);
   unload();
@@ -389,15 +408,18 @@ async function loadLocalTimeline(entry) {
   const file = state.local.timelines.get(entry.name + TIMELINE_SUFFIX);
   if (!file) return;
   try {
+    // 버전 1 파일은 chapters 만, 버전 2 부터 script 도 있다.
     const data = JSON.parse(await file.text());
     entry.timeline = parseChapters(data?.chapters);
+    entry.script = parseScript(data?.script);
   } catch {
     entry.timeline = [];
+    entry.script = [];
     showStatus(`타임라인 파일을 읽지 못했습니다: ${fileOf(entry.name)}${TIMELINE_SUFFIX}`, "error");
   }
   if (state.current === entry.name) {
-    state.chapter = -1;
     renderTimeline();
+    renderList();
   }
 }
 
@@ -415,6 +437,7 @@ function unload() {
   state.objectUrl = null;
   state.pendingSeek = null;
   state.chapter = -1;
+  state.scriptLine = -1;
 }
 
 function play(name) {
@@ -455,15 +478,52 @@ function seekTo(time) {
   updateChapter();
 }
 
-function updateChapter() {
-  const chapters = findVideo(state.current)?.timeline ?? [];
+// 지금 재생 위치가 속한 항목(시작 시각이 지난 마지막 항목)의 번호. 없으면 -1.
+function activeIndex(points) {
   let index = -1;
-  for (let i = 0; i < chapters.length; i += 1) {
-    if (chapters[i].time <= video.currentTime + 0.05) index = i;
+  for (let i = 0; i < points.length; i += 1) {
+    if (points[i].time <= video.currentTime + 0.05) index = i;
+    else break;
   }
-  if (index === state.chapter) return;
-  state.chapter = index;
-  chapterList.querySelectorAll("button").forEach((button, i) => button.setAttribute("aria-current", String(i === index)));
+  return index;
+}
+
+function markCurrent(list, index) {
+  list.querySelectorAll("button").forEach((button, i) => button.setAttribute("aria-current", String(i === index)));
+}
+
+function updateChapter() {
+  const entry = findVideo(state.current);
+  const chapter = activeIndex(entry?.timeline ?? []);
+  if (chapter !== state.chapter) {
+    state.chapter = chapter;
+    markCurrent(chapterList, chapter);
+  }
+  const line = activeIndex(entry?.script ?? []);
+  if (line !== state.scriptLine) {
+    state.scriptLine = line;
+    markCurrent(scriptList, line);
+    revealScriptLine(false);
+  }
+}
+
+// 재생 중인 문장이 스크립트 목록 안에 보이도록 목록만 스크롤한다(페이지는 움직이지 않는다).
+function revealScriptLine(immediate) {
+  if (scriptList.hidden || state.scriptLine < 0) return;
+  if (!immediate && Date.now() < state.scriptScrollPausedUntil) return;
+  const button = scriptList.querySelectorAll("button")[state.scriptLine];
+  if (!button) return;
+  const box = scriptList.getBoundingClientRect();
+  const row = button.getBoundingClientRect();
+  const margin = Math.min(48, box.height / 4);
+  if (row.top >= box.top + margin && row.bottom <= box.bottom - margin) return;
+  // 현재 문장을 목록 위쪽 1/3 지점에 둔다.
+  const top = scriptList.scrollTop + (row.top - box.top) - box.height / 3;
+  scriptList.scrollTo({ top: Math.max(0, top), behavior: immediate ? "auto" : "smooth" });
+}
+
+function pauseScriptScroll() {
+  state.scriptScrollPausedUntil = Date.now() + SCRIPT_SCROLL_PAUSE_MS;
 }
 
 function playNext() {
@@ -558,33 +618,65 @@ function renderPlayer() {
   }
 }
 
+function timelineButton(time, text, className) {
+  const button = document.createElement("button");
+  button.type = "button";
+  const label = document.createElement("span");
+  label.className = "time";
+  label.textContent = formatTime(time);
+  const body = document.createElement("span");
+  body.className = className;
+  body.textContent = text;
+  button.append(label, body);
+  button.addEventListener("click", () => seekTo(time));
+  const item = document.createElement("li");
+  item.append(button);
+  return item;
+}
+
 function renderTimeline() {
   const entry = findVideo(state.current);
-  timelineSection.hidden = !entry;
+  const hasChapters = Boolean(entry?.timeline.length);
+  const hasScript = Boolean(entry?.script.length);
+  // 둘 다 없으면 영역을 숨기고, 한쪽만 있으면 그쪽만 보인다.
+  timelineSection.hidden = !hasChapters && !hasScript;
   if (!entry) {
     chapterList.replaceChildren();
+    scriptList.replaceChildren();
     return;
   }
-  noChapters.hidden = entry.timeline.length > 0;
-  chapterList.replaceChildren(
-    ...entry.timeline.map((chapter) => {
-      const item = document.createElement("li");
-      const button = document.createElement("button");
-      button.type = "button";
-      const time = document.createElement("span");
-      time.className = "time";
-      time.textContent = formatTime(chapter.time);
-      const title = document.createElement("span");
-      title.className = "chapter-title";
-      title.textContent = chapter.title;
-      button.append(time, title);
-      button.addEventListener("click", () => seekTo(chapter.time));
-      item.append(button);
-      return item;
-    }),
-  );
+  chapterList.replaceChildren(...entry.timeline.map((c) => timelineButton(c.time, c.title, "chapter-title")));
+  scriptList.replaceChildren(...entry.script.map((line) => timelineButton(line.time, line.text, "script-text")));
   state.chapter = -1;
+  state.scriptLine = -1;
+  renderTimelineTab();
   updateChapter();
+}
+
+// 보일 탭: 고른 탭에 내용이 있으면 그것, 없으면 내용이 있는 쪽.
+function shownTimelineTab(entry) {
+  const has = { chapters: Boolean(entry?.timeline.length), script: Boolean(entry?.script.length) };
+  if (has[state.timelineTab]) return state.timelineTab;
+  return TIMELINE_TABS.find((tab) => has[tab]) ?? state.timelineTab;
+}
+
+function renderTimelineTab() {
+  const entry = findVideo(state.current);
+  const shown = shownTimelineTab(entry);
+  timelineTabs.hidden = !(entry?.timeline.length && entry?.script.length);
+  for (const button of timelineTabs.querySelectorAll("[data-timeline-tab]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.timelineTab === shown));
+  }
+  chapterList.hidden = shown !== "chapters";
+  scriptList.hidden = shown !== "script";
+  if (shown === "script") revealScriptLine(true);
+}
+
+function setTimelineTab(tab) {
+  if (!TIMELINE_TABS.includes(tab)) return;
+  state.timelineTab = tab;
+  store(STORAGE.timelineTab, tab);
+  renderTimelineTab();
 }
 
 function renderPlaylists() {
@@ -615,7 +707,12 @@ function renderList() {
       file.textContent = fileOf(entry.name);
       const meta = document.createElement("span");
       meta.className = "meta";
-      meta.textContent = [folderOf(entry.name), formatSize(entry.size), entry.timeline.length ? `챕터 ${entry.timeline.length}` : ""]
+      meta.textContent = [
+        folderOf(entry.name),
+        formatSize(entry.size),
+        entry.timeline.length ? `챕터 ${entry.timeline.length}` : "",
+        entry.script.length ? `스크립트 ${entry.script.length}문장` : "",
+      ]
         .filter(Boolean)
         .join(" · ");
       button.append(file, meta);
@@ -899,6 +996,21 @@ $("new-playlist").addEventListener("click", openNewPlaylist);
 deletePlaylistButton.addEventListener("click", openDeletePlaylist);
 pipButton.addEventListener("click", togglePip);
 
+for (const element of timelineTabs.querySelectorAll("[data-timeline-tab]")) {
+  element.addEventListener("click", () => setTimelineTab(element.dataset.timelineTab));
+}
+
+// 사용자가 스크립트 목록을 직접 움직이는 동안은 자동 스크롤을 잠시 멈춘다.
+// 자동 스크롤 자체도 scroll 이벤트를 내므로 scroll 이 아니라 입력 이벤트로 판단한다.
+// 문장을 누르는 것(탭)은 스크롤이 아니므로 멈추지 않는다.
+for (const type of ["touchmove", "wheel", "keydown"]) {
+  scriptList.addEventListener(type, pauseScriptScroll, { passive: true });
+}
+scriptList.addEventListener("pointerdown", (event) => {
+  // 문장 버튼이 아닌 곳(스크롤 막대 등)을 잡으면 직접 스크롤로 본다.
+  if (event.target === scriptList) pauseScriptScroll();
+});
+
 sheetForm.addEventListener("submit", (event) => {
   event.preventDefault();
   if (!state.busy && sheetSubmit) sheetSubmit();
@@ -949,6 +1061,7 @@ window.addEventListener("piece-settings-change", renderList);
 // ---------- 시작 ----------
 
 state.source = stored(STORAGE.source) === "local" ? "local" : "remote";
+state.timelineTab = TIMELINE_TABS.includes(stored(STORAGE.timelineTab)) ? stored(STORAGE.timelineTab) : "chapters";
 const savedServer = stored(STORAGE.server);
 if (savedServer) {
   try {

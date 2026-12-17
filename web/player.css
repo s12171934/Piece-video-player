@@ -215,10 +215,31 @@ video { width: 100%; height: 100%; background: #000000; }
   font-variant-numeric: tabular-nums;
 }
 
-.chapters .chapter-title { min-width: 0; overflow-wrap: anywhere; }
+.chapters .chapter-title, .chapters .script-text { min-width: 0; overflow-wrap: anywhere; }
 
 .chapters button[aria-current="true"] { background: var(--surface); color: var(--accent); font-weight: 600; }
 .chapters button[aria-current="true"] .time { color: var(--accent); }
+
+.timeline-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 8px;
+}
+.timeline-head h2 { margin: 0; }
+
+.segmented.compact button { min-height: 32px; padding: 0 12px; font-size: 14px; }
+
+/* 스크립트는 문장이 많으므로 목록 안에서 스크롤한다. */
+.chapters.script {
+  max-height: min(45vh, 360px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.chapters.script button { font-size: 15px; line-height: 1.45; }
 
 .library { display: grid; gap: 8px; align-content: start; }
 
