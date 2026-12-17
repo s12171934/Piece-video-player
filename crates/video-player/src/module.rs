@@ -6,7 +6,7 @@
 
 use crate::{
     config::{PieceSettings, keys},
-    library::{self, VideoEntry, VideoLocation},
+    library::{self, VideoEntry, VideoLocation, scoped_key},
     protocol::{
         self, API_DELETE, API_FOLDERS, API_LIBRARY, API_MOVE, API_PLAYLISTS, API_RENAME,
         FolderRequest, Library, MoveRequest, NameRequest, Playlist, PlaylistsRequest,
@@ -128,18 +128,42 @@ pub struct ToolsState {
     pub busy: bool,
 }
 
+/// 목록의 한 묶음: 이 Mac 의 영상 폴더, 또는 원격 서버 하나.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LibraryGroup {
+    /// 원격 서버 주소. 이 Mac 의 폴더면 `None`.
+    pub server: Option<String>,
+    /// 화면에 보일 이름(`protocol::server_label`, 이 Mac 은 "이 Mac").
+    pub label: String,
+    pub videos: Vec<VideoEntry>,
+    /// 빈 폴더를 포함한 하위 폴더(상대 경로).
+    pub folders: Vec<String>,
+    pub playlists: Vec<Playlist>,
+    /// 마지막으로 불러오지 못한 이유. 있으면 `videos` 는 비어 있다.
+    pub error: Option<String>,
+    pub loading: bool,
+}
+
+impl LibraryGroup {
+    /// 이 묶음의 항목(영상·재생목록·폴더) 이름을 명령에 쓰는 키로 바꾼다.
+    pub fn key(&self, name: &str) -> String {
+        scoped_key(self.server.as_deref(), name)
+    }
+}
+
 /// `main`·`settings` 표면의 상태.
 #[derive(Clone, Debug, Default)]
 pub struct VideoPlayerState {
     pub source: Source,
     pub settings: PieceSettings,
+    /// 소스의 묶음들. 이 Mac 이면 하나, 원격이면 설정한 서버마다 하나(설정 순서).
+    pub groups: Vec<LibraryGroup>,
+    /// 모든 묶음의 영상을 묶음 순서대로 이은 것.
     pub videos: Vec<VideoEntry>,
-    pub folders: Vec<String>,
-    pub playlists: Vec<Playlist>,
-    /// 선택한 재생목록. `None` 이면 전체 영상.
+    /// 선택한 재생목록의 키(`LibraryGroup::key`). `None` 이면 전체 영상.
     pub library: Option<String>,
     pub search: String,
-    /// 재생 중인 영상 이름.
+    /// 재생 중인 영상의 키(`VideoEntry::key`).
     pub current: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
@@ -156,32 +180,67 @@ impl VideoPlayerState {
     }
 
     pub fn remote_available(&self) -> bool {
-        self.settings.remote_server.is_some()
+        !self.settings.remote_servers.is_empty()
     }
 
     /// 사이드바에 보일 영상: 선택한 재생목록 순서(없으면 전체), 검색어로 거른다.
+    /// 검색어는 이름·폴더 경로와 서버 이름에 맞춘다.
     pub fn visible(&self) -> Vec<&VideoEntry> {
         let query = self.search.trim().to_lowercase();
-        let matches =
-            |video: &&VideoEntry| query.is_empty() || video.name.to_lowercase().contains(&query);
-        match self.library.as_ref().and_then(|name| self.playlist(name)) {
-            Some(playlist) => playlist
+        let label = |video: &VideoEntry| {
+            self.groups
+                .iter()
+                .find(|group| group.server == video.server)
+                .map(|group| group.label.to_lowercase())
+                .unwrap_or_default()
+        };
+        let matches = |video: &&VideoEntry| {
+            query.is_empty()
+                || video.name.to_lowercase().contains(&query)
+                || (video.server.is_some() && label(video).contains(&query))
+        };
+        match self.library.as_ref().and_then(|key| self.playlist(key)) {
+            Some((group, playlist)) => playlist
                 .items
                 .iter()
-                .filter_map(|item| self.videos.iter().find(|video| &video.name == item))
+                .filter_map(|item| group.videos.iter().find(|video| &video.name == item))
                 .filter(matches)
                 .collect(),
             None => self.videos.iter().filter(matches).collect(),
         }
     }
 
-    pub fn playlist(&self, name: &str) -> Option<&Playlist> {
-        self.playlists.iter().find(|playlist| playlist.name == name)
+    /// 키로 재생목록과 그 묶음을 찾는다.
+    pub fn playlist(&self, key: &str) -> Option<(&LibraryGroup, &Playlist)> {
+        self.groups.iter().find_map(|group| {
+            group
+                .playlists
+                .iter()
+                .find(|playlist| group.key(&playlist.name) == key)
+                .map(|playlist| (group, playlist))
+        })
+    }
+
+    pub fn group(&self, server: Option<&str>) -> Option<&LibraryGroup> {
+        self.groups
+            .iter()
+            .find(|group| group.server.as_deref() == server)
+    }
+
+    pub fn video(&self, key: &str) -> Option<&VideoEntry> {
+        self.videos.iter().find(|video| video.key() == key)
     }
 
     pub fn current_video(&self) -> Option<&VideoEntry> {
-        let current = self.current.as_ref()?;
-        self.videos.iter().find(|video| &video.name == current)
+        self.video(self.current.as_ref()?)
+    }
+
+    /// 원격 서버 중 불러오지 못한 것의 수.
+    pub fn failed_groups(&self) -> usize {
+        self.groups
+            .iter()
+            .filter(|group| group.error.is_some())
+            .count()
     }
 }
 
@@ -278,15 +337,21 @@ impl ModuleFactory for VideoPlayerFactory {
     }
 }
 
+/// 묶음 하나의 목록 결과: 영상(서버가 붙은)과 라이브러리.
+type Loaded = Result<(Vec<VideoEntry>, Library), String>;
+
 /// 작업 스레드가 돌려주는 값.
 enum Outcome {
     Library {
-        videos: Vec<VideoEntry>,
-        library: Library,
-        /// 이름이 바뀐 영상(`(이전, 이후)`). 재생 중이면 선택을 따라간다.
+        /// 묶음마다(`server`) 결과. `full` 이면 모든 묶음, 아니면 바꾼 묶음 하나다.
+        results: Vec<(Option<String>, Loaded)>,
+        full: bool,
+        /// 이름이 바뀐 영상의 키(`(이전, 이후)`). 재생 중이면 선택을 따라간다.
         renamed: Option<(String, String)>,
         notice: Option<String>,
     },
+    /// 바꾸는 작업이 실패했다. 목록은 그대로 둔다.
+    Failed(String),
     Tool(Result<String, String>),
 }
 
@@ -304,6 +369,14 @@ enum Job {
     Delete(String),
     CreateFolder(String),
     SavePlaylists(Vec<Playlist>, String),
+}
+
+/// `Target::run` 의 성공 값: 영상, 라이브러리, 이름이 바뀐 영상(상대 이름), 안내.
+struct Ran {
+    videos: Vec<VideoEntry>,
+    library: Library,
+    renamed: Option<(String, String)>,
+    notice: Option<String>,
 }
 
 pub struct VideoPlayerModule {
@@ -325,7 +398,9 @@ struct SettingChange {
 
 #[derive(Deserialize)]
 struct PlaylistItem {
+    /// 재생목록 키.
     playlist: String,
+    /// 영상 키.
     name: String,
 }
 
@@ -355,7 +430,14 @@ fn choice(payload: &Payload) -> Result<&'static str, ModuleError> {
 }
 
 impl Target {
-    fn run(&self, platform: &dyn Platform, job: Job) -> Result<Outcome, String> {
+    fn server(&self) -> Option<String> {
+        match self {
+            Target::Local { .. } => None,
+            Target::Remote { server } => Some(server.clone()),
+        }
+    }
+
+    fn run(&self, platform: &dyn Platform, job: Job) -> Result<Ran, String> {
         match self {
             Target::Local { folder, data } => {
                 let mut renamed = None;
@@ -387,7 +469,7 @@ impl Target {
                     }
                 };
                 let (scan, library) = library::load_library(folder, data)?;
-                Ok(Outcome::Library {
+                Ok(Ran {
                     videos: scan.videos,
                     library,
                     renamed,
@@ -450,6 +532,7 @@ impl Target {
                         modified: video.modified,
                         timeline: video.timeline.clone(),
                         script: video.script.clone(),
+                        server: Some(server.clone()),
                     })
                     .collect();
                 // 서버가 확장자를 붙였을 수 있다: 같은 폴더에서 새 이름으로 시작하는 항목을 찾는다.
@@ -465,7 +548,7 @@ impl Target {
                         .find(|v| v.name == wanted || v.name.starts_with(&format!("{wanted}.")))
                         .map(|v| (request.name, v.name.clone()))
                 });
-                Ok(Outcome::Library {
+                Ok(Ran {
                     videos,
                     library,
                     renamed,
@@ -495,7 +578,8 @@ impl VideoPlayerModule {
         };
     }
 
-    fn target(&self) -> Option<Target> {
+    /// 지금 소스의 묶음들(설정 순서).
+    fn targets(&self) -> Vec<Target> {
         match self.state.source {
             Source::Local => self
                 .state
@@ -505,13 +589,45 @@ impl VideoPlayerModule {
                 .map(|folder| Target::Local {
                     folder,
                     data: self.data_dir(),
-                }),
+                })
+                .into_iter()
+                .collect(),
             Source::Remote => self
                 .state
                 .settings
-                .remote_server
-                .clone()
-                .map(|server| Target::Remote { server }),
+                .remote_servers
+                .iter()
+                .map(|server| Target::Remote {
+                    server: server.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn label(&self, server: Option<&str>) -> String {
+        match server {
+            Some(server) => protocol::server_label(server, &self.state.settings.remote_servers),
+            None => "이 Mac".to_string(),
+        }
+    }
+
+    /// 키(`scoped_key`)를 `(서버, 이름)` 으로 나눈다. 원격 서버가 하나뿐이면 서버 없는 이름도 그 서버로 본다.
+    fn resolve<'a>(&self, key: &'a str) -> Result<(Option<String>, &'a str), String> {
+        if self.state.source == Source::Local {
+            return Ok((None, key));
+        }
+        let servers = &self.state.settings.remote_servers;
+        for server in servers {
+            if let Some(name) = key
+                .strip_prefix(server.as_str())
+                .and_then(|rest| rest.strip_prefix('#'))
+            {
+                return Ok((Some(server.clone()), name));
+            }
+        }
+        match servers.as_slice() {
+            [server] => Ok((Some(server.clone()), key)),
+            _ => Err(format!("어느 서버의 항목인지 알 수 없음: {key}")),
         }
     }
 
@@ -540,31 +656,115 @@ impl VideoPlayerModule {
             .map_err(|e| format!("작업을 시작할 수 없음: {e}"))
     }
 
-    /// 목록 작업을 시작한다. 마지막 요청의 결과만 반영한다.
-    fn library_job(&mut self, job: Job) -> Effects {
-        let Some(target) = self.target() else {
-            self.pending_library = None;
-            self.state.videos.clear();
-            self.state.folders.clear();
-            self.state.playlists.clear();
-            self.state.loading = false;
-            return match job {
-                Job::Load => invalidate(),
-                _ => Err("설정에서 영상 폴더나 원격 서버를 먼저 지정하세요".to_string()),
-            };
-        };
+    fn begin(&mut self) -> RequestId {
         let request = self.request_id();
         self.pending_library = Some(request);
         self.state.loading = true;
         self.state.error = None;
         self.state.notice = None;
+        request
+    }
+
+    /// 모든 묶음의 목록을 다시 읽는다. 원격 서버는 동시에 묻고, 한 서버가 실패해도 나머지는 보인다.
+    /// 마지막 요청의 결과만 반영한다.
+    fn load(&mut self) -> Effects {
+        let targets = self.targets();
+        // 설정한 순서대로 묶음을 맞춘다. 이미 읽은 목록은 결과가 올 때까지 그대로 보인다.
+        let groups = targets
+            .iter()
+            .map(|target| {
+                let server = target.server();
+                let mut group = self
+                    .state
+                    .group(server.as_deref())
+                    .cloned()
+                    .unwrap_or_else(|| LibraryGroup {
+                        label: self.label(server.as_deref()),
+                        server,
+                        ..LibraryGroup::default()
+                    });
+                group.loading = true;
+                group
+            })
+            .collect();
+        self.state.groups = groups;
+        self.rebuild_videos();
+        if targets.is_empty() {
+            self.pending_library = None;
+            self.state.loading = false;
+            self.state.current = None;
+            self.state.library = None;
+            return invalidate();
+        }
+        let request = self.begin();
         let platform = self.platform.clone();
         self.spawn(request, move || {
-            target
-                .run(platform.as_ref(), job)
-                .unwrap_or_else(|error| Outcome::Tool(Err(error)))
+            let results = thread::scope(|scope| {
+                let handles: Vec<_> = targets
+                    .iter()
+                    .map(|target| scope.spawn(|| target.run(platform.as_ref(), Job::Load)))
+                    .collect();
+                targets
+                    .iter()
+                    .zip(handles)
+                    .map(|(target, handle)| {
+                        let ran = handle
+                            .join()
+                            .unwrap_or_else(|_| Err("목록 작업이 중단됨".to_string()))
+                            .map(|ran| (ran.videos, ran.library));
+                        (target.server(), ran)
+                    })
+                    .collect()
+            });
+            Outcome::Library {
+                results,
+                full: true,
+                renamed: None,
+                notice: None,
+            }
         })?;
         invalidate()
+    }
+
+    /// 묶음 하나(`server`)를 바꾸는 작업. 성공하면 그 묶음만 새 목록으로 바꾼다.
+    fn change(&mut self, server: Option<String>, job: Job) -> Effects {
+        let target = self
+            .targets()
+            .into_iter()
+            .find(|target| target.server() == server)
+            .ok_or("설정에서 영상 폴더나 원격 서버를 먼저 지정하세요")?;
+        let request = self.begin();
+        if let Some(group) = self
+            .state
+            .groups
+            .iter_mut()
+            .find(|group| group.server == server)
+        {
+            group.loading = true;
+        }
+        let platform = self.platform.clone();
+        self.spawn(request, move || match target.run(platform.as_ref(), job) {
+            Ok(ran) => {
+                let key = |name: &str| scoped_key(server.as_deref(), name);
+                Outcome::Library {
+                    renamed: ran.renamed.map(|(old, new)| (key(&old), key(&new))),
+                    results: vec![(server, Ok((ran.videos, ran.library)))],
+                    full: false,
+                    notice: ran.notice,
+                }
+            }
+            Err(error) => Outcome::Failed(error),
+        })?;
+        invalidate()
+    }
+
+    fn rebuild_videos(&mut self) {
+        self.state.videos = self
+            .state
+            .groups
+            .iter()
+            .flat_map(|group| group.videos.iter().cloned())
+            .collect();
     }
 
     fn select_source(&mut self, source: Source) -> Effects {
@@ -583,10 +783,11 @@ impl VideoPlayerModule {
             self.state.source = source;
             self.state.current = None;
             self.state.library = None;
+            self.state.groups.clear();
             let _ = fs::create_dir_all(self.data_dir());
             let _ = fs::write(self.data_dir().join(SOURCE_FILE), source.choice());
         }
-        self.library_job(Job::Load)
+        self.load()
     }
 
     fn read_status(&self) -> Option<ServerStatus> {
@@ -610,8 +811,9 @@ impl VideoPlayerModule {
         PieceSettings::write(settings.as_ref(), &change.key, &change.value)?;
         let sources = |state: &VideoPlayerState| {
             (
+                state.source,
                 state.settings.folder.clone(),
-                state.settings.remote_server.clone(),
+                state.settings.remote_servers.clone(),
             )
         };
         let before = sources(&self.state);
@@ -619,23 +821,41 @@ impl VideoPlayerModule {
         if before != sources(&self.state) {
             self.state.current = None;
             self.state.library = None;
-            return self.library_job(Job::Load);
+            if before.0 != self.state.source {
+                self.state.groups.clear();
+            }
+            return self.load();
         }
         invalidate()
     }
 
+    /// 재생목록 하나(키)를 고쳐 그 묶음의 재생목록 전체를 저장한다.
     fn update_playlist(
         &mut self,
-        name: &str,
-        edit: impl FnOnce(&mut Playlist) -> String,
+        key: &str,
+        edit: impl FnOnce(&LibraryGroup, &mut Playlist) -> Result<String, String>,
     ) -> Effects {
-        let mut playlists = self.state.playlists.clone();
-        let playlist = playlists
-            .iter_mut()
-            .find(|playlist| playlist.name == name)
-            .ok_or_else(|| format!("재생목록이 없음: {name}"))?;
-        let message = edit(playlist);
-        self.library_job(Job::SavePlaylists(playlists, message))
+        let (group, playlist) = self
+            .state
+            .playlist(key)
+            .ok_or_else(|| format!("재생목록이 없음: {key}"))?;
+        let mut playlists = group.playlists.clone();
+        let index = group
+            .playlists
+            .iter()
+            .position(|p| p.name == playlist.name)
+            .unwrap_or_default();
+        let message = edit(group, &mut playlists[index])?;
+        let server = group.server.clone();
+        self.change(server, Job::SavePlaylists(playlists, message))
+    }
+
+    /// 키로 가리킨 묶음의 재생목록 목록(없으면 빈 목록)과 그 서버.
+    fn group_playlists(&self, server: &Option<String>) -> Result<Vec<Playlist>, String> {
+        self.state
+            .group(server.as_deref())
+            .map(|group| group.playlists.clone())
+            .ok_or_else(|| "목록을 먼저 불러오세요".to_string())
     }
 }
 
@@ -653,7 +873,7 @@ impl Module for VideoPlayerModule {
             Ok(dir) => self.state.tools.skill_dir = Some(dir),
             Err(error) => self.state.tools.output = Some(error),
         }
-        self.library_job(Job::Load)
+        self.load()
     }
 
     fn handle_action(&mut self, event: ActionEvent) -> Effects {
@@ -665,28 +885,38 @@ impl Module for VideoPlayerModule {
         if action == actions::REFRESH {
             self.reload_settings();
             self.state.server = self.read_status();
-            self.library_job(Job::Load)
+            self.load()
         } else if action == actions::SET_SOURCE {
             match choice(payload)? {
                 "remote" => self.select_source(Source::Remote),
                 _ => self.select_source(Source::Local),
             }
         } else if action == actions::SELECT_VIDEO {
-            let name = text(payload)?;
-            if !self.state.videos.iter().any(|video| video.name == name) {
-                return Err(format!("목록에 없는 영상: {name}"));
+            let key = text(payload)?;
+            let key = match self.state.video(key) {
+                Some(video) => video.key(),
+                // 서버가 하나면 서버 없는 이름도 받는다.
+                None => {
+                    let (server, name) = self.resolve(key)?;
+                    scoped_key(server.as_deref(), name)
+                }
+            };
+            if self.state.video(&key).is_none() {
+                return Err(format!("목록에 없는 영상: {key}"));
             }
-            self.state.current = Some(name.to_string());
+            self.state.current = Some(key);
             invalidate()
         } else if action == actions::SELECT_LIBRARY {
-            let name = text(payload)?;
-            self.state.library = if name.is_empty() {
+            let key = text(payload)?;
+            self.state.library = if key.is_empty() {
                 None
             } else {
+                let (server, name) = self.resolve(key)?;
+                let key = scoped_key(server.as_deref(), name);
                 self.state
-                    .playlist(name)
+                    .playlist(&key)
                     .ok_or_else(|| format!("재생목록이 없음: {name}"))?;
-                Some(name.to_string())
+                Some(key)
             };
             invalidate()
         } else if action == actions::SEARCH {
@@ -701,9 +931,9 @@ impl Module for VideoPlayerModule {
                 .state
                 .current
                 .as_ref()
-                .and_then(|current| visible.iter().position(|video| &video.name == current))
+                .and_then(|current| visible.iter().position(|video| &video.key() == current))
                 .and_then(|index| visible.get(index + 1))
-                .map(|video| video.name.clone());
+                .map(|video| video.key());
             match next {
                 Some(next) => {
                     self.state.current = Some(next);
@@ -712,63 +942,77 @@ impl Module for VideoPlayerModule {
                 None => Ok(Vec::new()),
             }
         } else if action == actions::RENAME_VIDEO {
-            self.library_job(Job::Rename(json(payload)?))
+            let mut request: RenameRequest = json(payload)?;
+            let (server, name) = self.resolve(&request.name)?;
+            request.name = name.to_string();
+            self.change(server, Job::Rename(request))
         } else if action == actions::MOVE_VIDEO {
-            self.library_job(Job::Move(json(payload)?))
+            let mut request: MoveRequest = json(payload)?;
+            let (server, name) = self.resolve(&request.name)?;
+            request.name = name.to_string();
+            self.change(server, Job::Move(request))
         } else if action == actions::DELETE_VIDEO {
-            let name = text(payload)?.to_string();
-            if self.state.current.as_deref() == Some(name.as_str()) {
+            let (server, name) = self.resolve(text(payload)?)?;
+            let key = scoped_key(server.as_deref(), name);
+            let name = name.to_string();
+            if self.state.current.as_deref() == Some(key.as_str()) {
                 self.state.current = None;
             }
-            self.library_job(Job::Delete(name))
+            self.change(server, Job::Delete(name))
         } else if action == actions::CREATE_FOLDER {
-            self.library_job(Job::CreateFolder(text(payload)?.trim().to_string()))
+            let (server, name) = self.resolve(text(payload)?.trim())?;
+            let name = name.trim().to_string();
+            self.change(server, Job::CreateFolder(name))
         } else if action == actions::CREATE_PLAYLIST {
-            let name = text(payload)?.trim().to_string();
+            let (server, name) = self.resolve(text(payload)?.trim())?;
+            let name = name.trim().to_string();
             if name.is_empty() {
                 return Err("재생목록 이름이 비어 있음".to_string());
             }
-            let mut playlists = self.state.playlists.clone();
+            let mut playlists = self.group_playlists(&server)?;
             playlists.push(Playlist {
                 name: name.clone(),
                 items: Vec::new(),
             });
             let message = format!("재생목록을 만들었습니다: {name}");
-            self.library_job(Job::SavePlaylists(playlists, message))
+            self.change(server, Job::SavePlaylists(playlists, message))
         } else if action == actions::DELETE_PLAYLIST {
-            let name = text(payload)?.to_string();
-            let mut playlists = self.state.playlists.clone();
+            let (server, name) = self.resolve(text(payload)?)?;
+            let key = scoped_key(server.as_deref(), name);
+            let mut playlists = self.group_playlists(&server)?;
             let before = playlists.len();
             playlists.retain(|playlist| playlist.name != name);
             if playlists.len() == before {
                 return Err(format!("재생목록이 없음: {name}"));
             }
-            if self.state.library.as_deref() == Some(name.as_str()) {
+            if self.state.library.as_deref() == Some(key.as_str()) {
                 self.state.library = None;
             }
             let message = format!("재생목록을 지웠습니다: {name}");
-            self.library_job(Job::SavePlaylists(playlists, message))
-        } else if action == actions::ADD_TO_PLAYLIST {
+            self.change(server, Job::SavePlaylists(playlists, message))
+        } else if action == actions::ADD_TO_PLAYLIST || action == actions::REMOVE_FROM_PLAYLIST {
             let item: PlaylistItem = json(payload)?;
-            if !self
-                .state
-                .videos
-                .iter()
-                .any(|video| video.name == item.name)
-            {
-                return Err(format!("목록에 없는 영상: {}", item.name));
+            let (server, playlist) = self.resolve(&item.playlist)?;
+            let playlist = scoped_key(server.as_deref(), playlist);
+            let (video_server, name) = self.resolve(&item.name)?;
+            let name = name.to_string();
+            if video_server != server {
+                return Err("다른 서버의 영상은 이 재생목록에 넣거나 뺄 수 없음".to_string());
             }
-            self.update_playlist(&item.playlist, |playlist| {
-                if !playlist.items.contains(&item.name) {
-                    playlist.items.push(item.name.clone());
+            if action == actions::REMOVE_FROM_PLAYLIST {
+                return self.update_playlist(&playlist, |_, playlist| {
+                    playlist.items.retain(|item| item != &name);
+                    Ok(format!("{} 에서 뺐습니다", playlist.name))
+                });
+            }
+            self.update_playlist(&playlist, |group, playlist| {
+                if !group.videos.iter().any(|video| video.name == name) {
+                    return Err(format!("목록에 없는 영상: {name}"));
                 }
-                format!("{} 에 추가했습니다", playlist.name)
-            })
-        } else if action == actions::REMOVE_FROM_PLAYLIST {
-            let item: PlaylistItem = json(payload)?;
-            self.update_playlist(&item.playlist, |playlist| {
-                playlist.items.retain(|name| name != &item.name);
-                format!("{} 에서 뺐습니다", playlist.name)
+                if !playlist.items.contains(&name) {
+                    playlist.items.push(name.clone());
+                }
+                Ok(format!("{} 에 추가했습니다", playlist.name))
             })
         } else if action == actions::SET_SETTING {
             self.set_setting(json(payload)?)
@@ -810,34 +1054,74 @@ impl Module for VideoPlayerModule {
         }
         self.pending_library = None;
         self.state.loading = false;
+        for group in &mut self.state.groups {
+            group.loading = false;
+        }
         match outcome {
             Some(Outcome::Library {
-                videos,
-                library,
+                results,
+                full,
                 renamed,
                 notice,
             }) => {
+                let single = results.len() == 1 && full;
+                let mut errors = Vec::new();
+                for (server, loaded) in results {
+                    let label = self.label(server.as_deref());
+                    let index = match self
+                        .state
+                        .groups
+                        .iter()
+                        .position(|group| group.server == server)
+                    {
+                        Some(index) => index,
+                        None => {
+                            self.state.groups.push(LibraryGroup {
+                                server,
+                                ..LibraryGroup::default()
+                            });
+                            self.state.groups.len() - 1
+                        }
+                    };
+                    let group = &mut self.state.groups[index];
+                    group.label = label;
+                    match loaded {
+                        Ok((videos, library)) => {
+                            group.videos = videos;
+                            group.folders = library.folders;
+                            group.playlists = library.playlists;
+                            group.error = None;
+                        }
+                        // 불러오지 못한 서버는 비우고 이유를 남긴다. 다른 서버는 그대로 보인다.
+                        Err(error) => {
+                            group.videos.clear();
+                            group.folders.clear();
+                            group.playlists.clear();
+                            group.error = Some(error.clone());
+                            errors.push(error);
+                        }
+                    }
+                }
+                self.rebuild_videos();
                 if let Some((old, new)) = renamed
                     && self.state.current.as_deref() == Some(old.as_str())
                 {
                     self.state.current = Some(new);
                 }
-                self.state.videos = videos;
-                self.state.folders = library.folders;
-                self.state.playlists = library.playlists;
-                if let Some(name) = &self.state.library
-                    && self.state.playlist(name).is_none()
+                if let Some(key) = &self.state.library
+                    && self.state.playlist(key).is_none()
                 {
                     self.state.library = None;
                 }
                 if self.state.current_video().is_none() {
                     self.state.current = None;
                 }
-                self.state.error = None;
+                // 묶음이 하나면 그 오류를 화면 오류로 올린다. 여럿이면 묶음마다 보인다.
+                self.state.error = if single { errors.pop() } else { None };
                 self.state.notice = notice;
             }
             // 작업이 실패해도 이전 목록은 유지한다(잘못된 이름 변경 등).
-            Some(Outcome::Tool(Err(error))) => self.state.error = Some(error),
+            Some(Outcome::Failed(error)) => self.state.error = Some(error),
             _ => self.state.error = Some("작업 결과 형식이 다름".to_string()),
         }
         invalidate()

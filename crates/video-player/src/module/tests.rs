@@ -5,10 +5,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+type Response = Result<Vec<u8>, String>;
+
 #[derive(Default)]
 struct FakePlatform {
     requests: Mutex<Vec<(String, String, Option<String>)>>,
     response: Mutex<Option<Result<Vec<u8>, String>>>,
+    /// 주소가 이 접두어로 시작하면 `response` 대신 이 응답을 쓴다.
+    by_server: Mutex<Vec<(String, Response)>>,
 }
 
 impl Platform for FakePlatform {
@@ -18,6 +22,15 @@ impl Platform for FakePlatform {
             url.into(),
             body.map(|b| String::from_utf8_lossy(b).into_owned()),
         ));
+        if let Some((_, response)) = self
+            .by_server
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(server, _)| url.starts_with(server.as_str()))
+        {
+            return response.clone();
+        }
         self.response
             .lock()
             .unwrap()
@@ -202,7 +215,7 @@ fn local_library_search_playlists_and_file_operations() {
         .handle_action(invoke(actions::CREATE_FOLDER, text("모음")))
         .unwrap();
     settle(&mut *module, &queue);
-    assert_eq!(state(&*module).folders, ["모음"]);
+    assert_eq!(state(&*module).groups[0].folders, ["모음"]);
     let movement = serde_json::json!({"name": "첫 영상.mp4", "folder": "모음"}).to_string();
     module
         .handle_action(invoke(actions::MOVE_VIDEO, text(&movement)))
@@ -238,7 +251,7 @@ fn local_library_search_playlists_and_file_operations() {
         .unwrap();
     settle(&mut *module, &queue);
     assert_eq!(state(&*module).library, None);
-    assert!(state(&*module).playlists.is_empty());
+    assert!(state(&*module).groups[0].playlists.is_empty());
     module.stop().unwrap();
     let _ = fs::remove_dir_all(root);
 }
@@ -350,5 +363,115 @@ fn server_status_is_read_and_goes_stale() {
         .handle_action(invoke(actions::REFRESH_STATUS, Payload::Empty))
         .unwrap();
     assert!(state(&*module).server.is_none());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn several_servers_merge_and_route_by_server() {
+    let root = temp("servers");
+    let platform = Arc::new(FakePlatform::default());
+    let library = |names: &[&str], playlist: &str| Library {
+        videos: names
+            .iter()
+            .map(|name| protocol::LibraryVideo {
+                name: name.to_string(),
+                size: 1,
+                modified: 1,
+                timeline: Vec::new(),
+                script: Vec::new(),
+            })
+            .collect(),
+        folders: Vec::new(),
+        playlists: vec![Playlist {
+            name: playlist.into(),
+            items: Vec::new(),
+        }],
+    };
+    let a = "https://a.tail0000.ts.net:8443";
+    let b = "https://b.tail0000.ts.net:8443";
+    let c = "https://c.tail0000.ts.net:8443";
+    *platform.by_server.lock().unwrap() = vec![
+        (
+            a.into(),
+            Ok(serde_json::to_vec(&library(&["같은.mp4", "a.mp4"], "목록")).unwrap()),
+        ),
+        (
+            b.into(),
+            Ok(serde_json::to_vec(&library(&["같은.mp4"], "목록")).unwrap()),
+        ),
+        (c.into(), Err("서버에 연결할 수 없음".into())),
+    ];
+    let (mut module, queue, _settings) = start(&root, platform.clone());
+    let setting =
+        serde_json::json!({"key": keys::REMOTE_SERVER, "value": format!("{a}\n{c}, {b}")})
+            .to_string();
+    module
+        .handle_action(invoke(actions::SET_SETTING, text(&setting)))
+        .unwrap();
+    settle(&mut *module, &queue);
+    let s = state(&*module);
+    let labels: Vec<&str> = s.groups.iter().map(|g| g.label.as_str()).collect();
+    assert_eq!(labels, ["a", "c", "b"], "설정 순서대로 묶는다");
+    assert_eq!(s.groups[1].error.as_deref(), Some("서버에 연결할 수 없음"));
+    assert_eq!(s.error, None, "한 서버의 실패는 묶음에만 표시한다");
+    assert_eq!(s.failed_groups(), 1);
+    let keys: Vec<String> = s.visible().iter().map(|v| v.key()).collect();
+    assert_eq!(
+        keys,
+        [
+            format!("{a}#같은.mp4"),
+            format!("{a}#a.mp4"),
+            format!("{b}#같은.mp4")
+        ]
+    );
+    // 서버 이름으로도 검색한다.
+    module
+        .handle_action(invoke(actions::SEARCH, text("b")))
+        .unwrap();
+    assert_eq!(state(&*module).visible().len(), 1);
+    module
+        .handle_action(invoke(actions::SEARCH, text("")))
+        .unwrap();
+
+    // 같은 이름이어도 키로 구분하고, 관리 요청은 그 영상의 서버로 보낸다.
+    let key_b = format!("{b}#같은.mp4");
+    module
+        .handle_action(invoke(actions::SELECT_VIDEO, text(&key_b)))
+        .unwrap();
+    assert_eq!(
+        state(&*module).current_video().unwrap().location,
+        VideoLocation::Url(format!("{b}/videos/%EA%B0%99%EC%9D%80.mp4"))
+    );
+    let item = serde_json::json!({"playlist": format!("{b}#목록"), "name": key_b}).to_string();
+    module
+        .handle_action(invoke(actions::ADD_TO_PLAYLIST, text(&item)))
+        .unwrap();
+    settle(&mut *module, &queue);
+    let wrong = serde_json::json!({"playlist": format!("{a}#목록"), "name": key_b}).to_string();
+    assert!(
+        module
+            .handle_action(invoke(actions::ADD_TO_PLAYLIST, text(&wrong)))
+            .is_err()
+    );
+    module
+        .handle_action(invoke(actions::DELETE_VIDEO, text(&format!("{a}#a.mp4"))))
+        .unwrap();
+    settle(&mut *module, &queue);
+    let requests = platform.requests.lock().unwrap().clone();
+    let changes: Vec<(String, String)> = requests
+        .iter()
+        .filter(|r| r.0 != "GET")
+        .map(|r| (r.1.clone(), r.2.clone().unwrap_or_default()))
+        .collect();
+    assert_eq!(changes[0].0, format!("{b}/api/playlists"));
+    assert!(changes[0].1.contains("같은.mp4"));
+    assert_eq!(changes[1].0, format!("{a}/api/delete"));
+    assert_eq!(changes[1].1, r#"{"name":"a.mp4"}"#);
+    // 바꾼 서버만 새 목록으로 바뀌고, 다른 서버의 묶음과 오류는 그대로다.
+    assert_eq!(state(&*module).current.as_deref(), Some(key_b.as_str()));
+    assert_eq!(
+        state(&*module).groups[1].error.as_deref(),
+        Some("서버에 연결할 수 없음")
+    );
     let _ = fs::remove_dir_all(root);
 }

@@ -7,6 +7,11 @@ const MAX_VIDEOS = 2000;
 const REQUEST_TIMEOUT_MS = 15000;
 // 사용자가 스크립트 목록을 직접 움직인 뒤 이 시간 동안은 현재 문장으로 자동 스크롤하지 않는다.
 const SCRIPT_SCROLL_PAUSE_MS = 4000;
+// 한 번에 연결하는 원격 서버의 최대 수. protocol.rs 의 MAX_SERVERS 와 같아야 한다.
+const MAX_SERVERS = 8;
+// 보드 iOS 의 글자 설정(piece.json ios.web.settings 의 type text). 있으면 화면 입력 대신 이 값을 쓴다.
+const SERVERS_SETTING = "remoteServers";
+const DUO_TABS = ["list", "chapters", "script"];
 
 // 원격 API 경로는 crates/video-player/src/protocol.rs 와 같아야 한다.
 const API = {
@@ -21,6 +26,7 @@ const API = {
 
 const STORAGE = {
   source: "videoPlayer.source",
+  // 화면에서 입력한 서버 주소들(줄바꿈으로 이음). 보드 설정이 있으면 쓰지 않는다.
   server: "videoPlayer.server",
   timelineTab: "videoPlayer.timelineTab",
 };
@@ -58,11 +64,17 @@ const sheetTitle = $("sheet-title");
 const sheetContent = $("sheet-content");
 const sheetError = $("sheet-error");
 const sheetActions = $("sheet-actions");
+const app = $("app");
+const nowLine = $("now-line");
+const duoTabs = $("duo-tabs");
+const serverNote = $("server-note");
+const settingsNote = $("settings-note");
 
 const state = {
   source: "remote",
-  server: "",
-  connected: false,
+  // 원격 서버마다 { url, label, library, connected, loading, error }. 설정 순서대로.
+  servers: [],
+  // 모든 서버(또는 이 기기)의 목록을 합친 것. 영상·재생목록마다 server·key 가 있다.
   library: emptyLibrary(),
   local: { files: new Map(), timelines: new Map(), chosen: false, label: "" },
   playlist: "",
@@ -75,6 +87,9 @@ const state = {
   busy: false,
   objectUrl: null,
   pendingSeek: null,
+  // 반쯤 접힘(보드가 window.pieceHalfFolded 로 알린다)과 그때 아래 절반에 보일 탭.
+  folded: false,
+  duoTab: "list",
 };
 
 function emptyLibrary() {
@@ -102,6 +117,16 @@ function store(key, value) {
 function setting(key, fallback) {
   const value = window.pieceSettings?.[key];
   return typeof value === "boolean" ? value : fallback;
+}
+
+// 보드의 글자 설정. 옛 보드(글자 설정 미지원)에서는 null.
+function textSetting(key) {
+  const value = window.pieceSettings?.[key];
+  return typeof value === "string" ? value : null;
+}
+
+function serversFromSettings() {
+  return textSetting(SERVERS_SETTING) !== null;
 }
 
 // ---------- 이름·형식 ----------
@@ -171,8 +196,52 @@ function normalizeServer(text) {
   return `${match[1].toLowerCase()}://${match[2]}`;
 }
 
-function videoUrl(name) {
-  return state.server + API.videos + name.split("/").map(encodeURIComponent).join("/");
+// 줄바꿈·쉼표·공백으로 나눈 여러 주소. 주소마다 normalizeServer 로 맞추고 중복을 뺀다(대소문자 무시).
+// protocol.rs 의 parse_servers 와 같은 규칙이다.
+function parseServers(text) {
+  const servers = [];
+  const rejected = [];
+  for (const item of String(text ?? "").split(/[\s,]+/).filter(Boolean)) {
+    let server;
+    try {
+      server = normalizeServer(item);
+    } catch (error) {
+      rejected.push({ item, error: error.message });
+      continue;
+    }
+    if (servers.some((s) => s.toLowerCase() === server.toLowerCase())) continue;
+    if (servers.length >= MAX_SERVERS) {
+      rejected.push({ item, error: `원격 서버는 최대 ${MAX_SERVERS}개까지 지정할 수 있습니다` });
+      continue;
+    }
+    servers.push(server);
+  }
+  return { servers, rejected };
+}
+
+// 서버를 구분할 짧은 이름: 호스트의 첫 마디. IP 나 점 없는 호스트는 호스트:포트. 겹치면 호스트:포트.
+// protocol.rs 의 server_label 과 같은 규칙이다.
+function serverLabel(server, servers) {
+  const short = (url) => {
+    const authority = url.replace(/^[a-z]+:\/\//i, "");
+    const host = authority.replace(/:\d+$/, "");
+    const numeric = /^[\d.]+$/.test(host) || host.includes(":");
+    return { label: numeric || !host.includes(".") ? authority : host.split(".")[0], authority };
+  };
+  const { label, authority } = short(server);
+  const clashes = servers.some(
+    (other) => other.toLowerCase() !== server.toLowerCase() && short(other).label.toLowerCase() === label.toLowerCase(),
+  );
+  return clashes ? authority : label;
+}
+
+// 원격 항목의 키: "<서버>#<이름>". 이 기기 항목은 이름 그대로다(crates/video-player 의 scoped_key).
+function keyOf(server, name) {
+  return server ? `${server}#${name}` : name;
+}
+
+function videoUrl(entry) {
+  return entry.server + API.videos + entry.name.split("/").map(encodeURIComponent).join("/");
 }
 
 // library.rs 의 check_relative 와 같은 규칙(빈 조각, 숨김 조각, ., .. 거절).
@@ -198,11 +267,13 @@ function parseScript(value) {
     .sort((a, b) => a.time - b.time);
 }
 
-function parseLibrary(data) {
+function parseLibrary(data, server) {
   if (!data || !Array.isArray(data.videos)) throw new Error("서버 응답 형식이 올바르지 않습니다");
   const videos = data.videos
     .filter((v) => v && typeof v.name === "string" && v.name)
     .map((v) => ({
+      server,
+      key: keyOf(server, v.name),
       name: v.name,
       size: Number(v.size) || 0,
       modified: Number(v.modified) || 0,
@@ -215,7 +286,12 @@ function parseLibrary(data) {
     .sort(compareNames);
   const playlists = (Array.isArray(data.playlists) ? data.playlists : [])
     .filter((p) => p && typeof p.name === "string")
-    .map((p) => ({ name: p.name, items: (Array.isArray(p.items) ? p.items : []).filter((i) => typeof i === "string") }));
+    .map((p) => ({
+      server,
+      key: keyOf(server, p.name),
+      name: p.name,
+      items: (Array.isArray(p.items) ? p.items : []).filter((i) => typeof i === "string"),
+    }));
   return { videos, folders, playlists };
 }
 
@@ -243,12 +319,12 @@ function setBusy(busy) {
 
 // ---------- 원격 API ----------
 
-async function request(path, method = "GET", body) {
+async function request(server, path, method = "GET", body) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   let response;
   try {
-    response = await fetch(state.server + path, {
+    response = await fetch(server + path, {
       method,
       headers: body === undefined ? undefined : { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -273,36 +349,79 @@ async function request(path, method = "GET", body) {
   if (!response.ok) {
     throw new Error(typeof data?.error === "string" && data.error ? data.error : `서버 오류 (${response.status})`);
   }
-  return parseLibrary(data);
+  return parseLibrary(data, server);
 }
 
-async function connect(server) {
-  state.server = server;
+function findServer(url) {
+  return state.servers.find((s) => s.url === url) ?? null;
+}
+
+function connectedServers() {
+  return state.servers.filter((s) => s.connected);
+}
+
+// 서버 목록을 정하고 모두 동시에 불러온다. 한 서버가 실패해도 나머지는 보인다.
+let connectRound = 0;
+async function connectAll(urls) {
+  const round = ++connectRound;
+  const previous = new Map(state.servers.map((s) => [s.url, s]));
+  state.servers = urls.map((url) => ({
+    url,
+    label: serverLabel(url, urls),
+    library: previous.get(url)?.library ?? emptyLibrary(),
+    connected: previous.get(url)?.connected ?? false,
+    loading: true,
+    error: "",
+  }));
+  rebuildLibrary();
   setBusy(true);
-  showStatus("목록을 불러오는 중…");
-  try {
-    const library = await request(API.library);
-    store(STORAGE.server, server);
-    state.connected = true;
-    applyLibrary(library);
-    showStatus(library.videos.length === 0 ? "서버에 영상이 없습니다." : "");
-  } catch (error) {
-    state.connected = false;
-    applyLibrary(emptyLibrary());
-    showStatus(error.message, "error");
-  } finally {
-    setBusy(false);
-    renderAll();
-  }
+  showStatus(urls.length ? "목록을 불러오는 중…" : "");
+  renderAll();
+  await Promise.all(
+    state.servers.map(async (server) => {
+      try {
+        const library = await request(server.url, API.library);
+        if (round !== connectRound) return;
+        server.library = library;
+        server.connected = true;
+        server.error = "";
+      } catch (error) {
+        if (round !== connectRound) return;
+        server.library = emptyLibrary();
+        server.connected = false;
+        server.error = error.message;
+      } finally {
+        server.loading = false;
+      }
+      if (round === connectRound) {
+        rebuildLibrary();
+        renderAll();
+      }
+    }),
+  );
+  if (round !== connectRound) return;
+  setBusy(false);
+  rebuildLibrary();
+  const failed = state.servers.filter((s) => s.error);
+  if (state.servers.length === 1 && failed.length === 1) showStatus(failed[0].error, "error");
+  else if (failed.length > 0) showStatus(`서버 ${state.servers.length}개 중 ${failed.length}개에 연결하지 못했습니다. 목록의 서버 줄에서 이유를 보세요.`, "error");
+  else showStatus(state.servers.length && state.library.videos.length === 0 ? "서버에 영상이 없습니다." : "");
+  renderAll();
 }
 
-// 바꾸는 요청을 보내고 돌아온 라이브러리를 적용한다. 성공하면 true.
-async function mutate(path, method, body, { moved, done } = {}) {
+// 한 서버에 바꾸는 요청을 보내고 돌아온 라이브러리를 그 서버에 적용한다. 성공하면 true.
+async function mutate(server, path, method, body, { moved, done } = {}) {
   setBusy(true);
   sheetError.hidden = true;
   try {
-    const library = await request(path, method, body);
-    applyLibrary(library, moved);
+    const library = await request(server, path, method, body);
+    const target = findServer(server);
+    if (target) {
+      target.library = library;
+      target.connected = true;
+      target.error = "";
+    }
+    rebuildLibrary(moved);
     if (done) done(library);
     closeSheet();
     showStatus("");
@@ -323,17 +442,39 @@ async function mutate(path, method, body, { moved, done } = {}) {
 
 // ---------- 라이브러리 ----------
 
-function findVideo(name) {
-  return state.library.videos.find((v) => v.name === name) ?? null;
+function findVideo(key) {
+  return state.library.videos.find((v) => v.key === key) ?? null;
 }
 
 function currentPlaylist() {
-  return state.library.playlists.find((p) => p.name === state.playlist) ?? null;
+  return state.library.playlists.find((p) => p.key === state.playlist) ?? null;
+}
+
+function foldersOf(server) {
+  return state.source === "local" ? state.library.folders : (findServer(server)?.library.folders ?? []);
+}
+
+function playlistsOf(server) {
+  return state.library.playlists.filter((p) => p.server === server);
+}
+
+// 원격이면 서버들의 목록을 설정 순서대로 합친다. moved 는 { from, to } 키.
+function rebuildLibrary(moved) {
+  if (state.source === "remote") {
+    state.library = {
+      videos: state.servers.flatMap((s) => s.library.videos),
+      folders: [],
+      playlists: state.servers.flatMap((s) => s.library.playlists),
+    };
+  }
+  applyLibrary(state.library, moved);
 }
 
 function applyLibrary(library, moved) {
   state.library = library;
   if (state.playlist && !currentPlaylist()) state.playlist = "";
+  // 불러오는 중인 서버의 영상은 결과가 올 때까지 그대로 둔다.
+  if (state.current && findServer(state.current.split("#")[0])?.loading) return;
   if (!state.current) return;
   if (moved && moved.from === state.current && moved.to !== moved.from && findVideo(moved.to)) {
     relocateCurrent(moved.to);
@@ -352,7 +493,7 @@ function visibleVideos() {
     const seen = new Set();
     entries = [];
     for (const item of playlist.items) {
-      const entry = findVideo(item);
+      const entry = findVideo(keyOf(playlist.server, item));
       if (entry && !seen.has(item)) {
         seen.add(item);
         entries.push(entry);
@@ -362,7 +503,9 @@ function visibleVideos() {
     entries = state.library.videos;
   }
   const query = state.query.trim().toLowerCase();
-  return query ? entries.filter((v) => v.name.toLowerCase().includes(query)) : entries;
+  if (!query) return entries;
+  const label = (entry) => (entry.server ? (findServer(entry.server)?.label ?? "").toLowerCase() : "");
+  return entries.filter((v) => v.name.toLowerCase().includes(query) || label(v).includes(query));
 }
 
 // ---------- 이 기기 소스 ----------
@@ -386,7 +529,7 @@ function chooseLocal(files, fromFolder) {
     else if (hasVideoExtension(name) && videoFiles.size < MAX_VIDEOS) videoFiles.set(name, file);
   }
   const videos = [...videoFiles.entries()]
-    .map(([name, file]) => ({ name, size: file.size, modified: Math.floor(file.lastModified / 1000), timeline: [], script: [] }))
+    .map(([name, file]) => ({ server: "", key: name, name, size: file.size, modified: Math.floor(file.lastModified / 1000), timeline: [], script: [] }))
     .sort((a, b) => compareNames(a.name, b.name));
   const folders = [...new Set(videos.map((v) => folderOf(v.name)).filter(Boolean))].sort(compareNames);
   unload();
@@ -401,7 +544,7 @@ function chooseLocal(files, fromFolder) {
   state.playlist = "";
   showStatus(videos.length === 0 ? "재생할 영상(mp4·m4v·mov)이 없습니다." : "");
   renderAll();
-  if (videos.length > 0) play(videos[0].name);
+  if (videos.length > 0) play(videos[0].key);
 }
 
 async function loadLocalTimeline(entry) {
@@ -440,18 +583,18 @@ function unload() {
   state.scriptLine = -1;
 }
 
-function play(name) {
-  const entry = findVideo(name);
+function play(key) {
+  const entry = findVideo(key);
   if (!entry) return;
   unload();
-  state.current = name;
+  state.current = key;
   if (state.source === "local") {
-    const file = state.local.files.get(name);
+    const file = state.local.files.get(entry.name);
     if (!file) return;
     state.objectUrl = URL.createObjectURL(file);
     video.src = state.objectUrl;
   } else {
-    video.src = videoUrl(name);
+    video.src = videoUrl(entry);
   }
   renderAll();
   video.play().catch(() => {
@@ -461,12 +604,13 @@ function play(name) {
 }
 
 // 재생 중인 영상의 이름이 바뀌거나 옮겨지면 같은 위치에서 이어 본다.
-function relocateCurrent(name) {
+function relocateCurrent(key) {
+  const entry = findVideo(key);
   const position = video.currentTime;
   const wasPlaying = !video.paused;
-  state.current = name;
+  state.current = key;
   state.pendingSeek = position;
-  video.src = videoUrl(name);
+  video.src = videoUrl(entry);
   if (wasPlaying) video.play().catch(() => {});
 }
 
@@ -505,6 +649,18 @@ function updateChapter() {
     markCurrent(scriptList, line);
     revealScriptLine(false);
   }
+  renderNowLine(entry);
+}
+
+// 접힘 배치의 위 절반에 보이는 타임라인 한 줄: 지금 문장(없으면 목차 제목).
+function renderNowLine(entry) {
+  if (!state.folded) return;
+  const point = entry?.script[state.scriptLine] ?? null;
+  const chapter = entry?.timeline[state.chapter] ?? null;
+  const text = point ? point.text : chapter ? chapter.title : entry ? fileOf(entry.name) : "";
+  const time = point ? point.time : chapter ? chapter.time : null;
+  const line = time === null ? text : `${formatTime(time)}  ${text}`;
+  if (nowLine.textContent !== line) nowLine.textContent = line;
 }
 
 // 재생 중인 문장이 스크립트 목록 안에 보이도록 목록만 스크롤한다(페이지는 움직이지 않는다).
@@ -529,8 +685,8 @@ function pauseScriptScroll() {
 function playNext() {
   if (!setting("autoplayNext", true) || !state.current) return;
   const entries = visibleVideos();
-  const index = entries.findIndex((v) => v.name === state.current);
-  if (index >= 0 && index + 1 < entries.length) play(entries[index + 1].name);
+  const index = entries.findIndex((v) => v.key === state.current);
+  if (index >= 0 && index + 1 < entries.length) play(entries[index + 1].key);
 }
 
 // ---------- PiP ----------
@@ -569,6 +725,7 @@ function renderPip() {
 // ---------- 화면 ----------
 
 function renderAll() {
+  renderDuo();
   renderSource();
   renderPlayer();
   renderTimeline();
@@ -582,17 +739,29 @@ function renderSource() {
   $("source-local").setAttribute("aria-pressed", String(!remote));
   $("remote-panel").hidden = !remote;
   $("local-panel").hidden = remote;
+  // 보드 설정에 서버 주소가 있으면 화면 입력칸을 숨긴다(옛 보드는 입력칸을 쓴다).
+  const fromSettings = serversFromSettings();
+  serverForm.hidden = fromSettings;
+  serverNote.hidden = fromSettings;
+  settingsNote.hidden = !fromSettings;
+  const connected = connectedServers();
   sourceLabel.textContent = remote
-    ? state.connected
-      ? state.server.replace(/^https?:\/\//, "")
-      : "연결 안 됨"
+    ? state.servers.length === 0
+      ? fromSettings
+        ? "피스 설정에서 서버 주소를 입력하세요"
+        : "연결 안 됨"
+      : state.servers.length === 1
+        ? connected.length
+          ? state.servers[0].url.replace(/^https?:\/\//, "")
+          : "연결 안 됨"
+        : `서버 ${connected.length}/${state.servers.length}개 연결 · ${state.servers.map((s) => s.label).join(", ")}`
     : state.local.chosen
       ? state.local.label
       : "폴더를 선택하지 않음";
-  manageTools.hidden = !remote || !state.connected;
+  manageTools.hidden = !remote || connected.length === 0;
   manageNote.hidden = remote;
-  refreshButton.hidden = !remote || !state.server;
-  playlistSelect.hidden = !remote || !state.connected;
+  refreshButton.hidden = !remote || state.servers.length === 0;
+  playlistSelect.hidden = !remote || connected.length === 0;
   deletePlaylistButton.hidden = !currentPlaylist();
 }
 
@@ -601,15 +770,24 @@ function renderPlayer() {
   video.hidden = !playing;
   placeholder.hidden = playing;
   nowTitle.hidden = !playing;
-  nowTitle.textContent = playing ? fileOf(state.current) : "";
+  const entry = findVideo(state.current);
+  nowTitle.textContent = entry ? fileOf(entry.name) : "";
+  nowLine.textContent = "";
+  renderNowLine(entry);
   if (!playing) {
     const remote = state.source === "remote";
     hint.textContent = remote
-      ? state.connected
+      ? connectedServers().length
         ? state.library.videos.length === 0
           ? "서버에 영상이 없습니다"
           : "목록에서 영상을 선택하세요"
-        : "Mac 의 공유 주소를 입력하세요"
+        : state.servers.some((s) => s.loading)
+          ? "목록을 불러오는 중…"
+          : state.servers.length
+            ? "서버에 연결하지 못했습니다"
+            : serversFromSettings()
+              ? "피스 설정에서 Mac 의 공유 주소를 입력하세요"
+              : "Mac 의 공유 주소를 입력하세요"
       : !state.local.chosen
         ? "영상이 있는 폴더를 선택하세요"
         : state.library.videos.length === 0
@@ -681,11 +859,69 @@ function setTimelineTab(tab) {
 
 function renderPlaylists() {
   const options = [new Option(`전체 영상 (${state.library.videos.length})`, "")];
+  const several = state.servers.length > 1;
   for (const playlist of state.library.playlists) {
-    options.push(new Option(`${playlist.name} (${playlist.items.length})`, playlist.name));
+    const label = several ? `${findServer(playlist.server)?.label ?? ""} · ${playlist.name}` : playlist.name;
+    options.push(new Option(`${label} (${playlist.items.length})`, playlist.key));
   }
   playlistSelect.replaceChildren(...options);
   playlistSelect.value = state.playlist;
+}
+
+function videoItem(entry, manageable) {
+  const item = document.createElement("li");
+  item.setAttribute("aria-current", String(entry.key === state.current));
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "item";
+  const file = document.createElement("span");
+  file.className = "file";
+  file.textContent = fileOf(entry.name);
+  const meta = document.createElement("span");
+  meta.className = "meta";
+  meta.textContent = [
+    folderOf(entry.name),
+    formatSize(entry.size),
+    entry.timeline.length ? `챕터 ${entry.timeline.length}` : "",
+    entry.script.length ? `스크립트 ${entry.script.length}문장` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  button.append(file, meta);
+  button.addEventListener("click", () => play(entry.key));
+  item.append(button);
+  if (manageable) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "more";
+    more.textContent = "⋯";
+    more.setAttribute("aria-label", `${fileOf(entry.name)} 메뉴`);
+    more.addEventListener("click", () => openItemMenu(entry.key));
+    item.append(more);
+  }
+  return item;
+}
+
+// 서버 묶음의 머리글: 서버 이름과 연결 상태(영상 수·불러오는 중·오류).
+function serverHeader(server, shown) {
+  const item = document.createElement("li");
+  item.className = "group";
+  const name = document.createElement("span");
+  name.className = "group-name";
+  name.textContent = server.label;
+  name.title = server.url;
+  const detail = document.createElement("span");
+  detail.className = server.error ? "group-detail error" : "group-detail";
+  const total = server.library.videos.length;
+  detail.textContent = server.loading
+    ? "불러오는 중…"
+    : server.error
+      ? server.error
+      : shown === total
+        ? `영상 ${total}개`
+        : `영상 ${shown}/${total}개`;
+  item.append(name, detail);
+  return item;
 }
 
 function renderList() {
@@ -694,43 +930,18 @@ function renderList() {
   const total = currentPlaylist() ? currentPlaylist().items.length : state.library.videos.length;
   count.textContent = total > 0 ? (entries.length === total ? `${total}개` : `${entries.length}/${total}개`) : "";
   autoplayState.textContent = setting("autoplayNext", true) ? "다음 영상 자동 재생" : "자동 재생 꺼짐";
-  const manageable = state.source === "remote" && state.connected;
-  list.replaceChildren(
-    ...entries.map((entry) => {
-      const item = document.createElement("li");
-      item.setAttribute("aria-current", String(entry.name === state.current));
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "item";
-      const file = document.createElement("span");
-      file.className = "file";
-      file.textContent = fileOf(entry.name);
-      const meta = document.createElement("span");
-      meta.className = "meta";
-      meta.textContent = [
-        folderOf(entry.name),
-        formatSize(entry.size),
-        entry.timeline.length ? `챕터 ${entry.timeline.length}` : "",
-        entry.script.length ? `스크립트 ${entry.script.length}문장` : "",
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      button.append(file, meta);
-      button.addEventListener("click", () => play(entry.name));
-      item.append(button);
-      if (manageable) {
-        const more = document.createElement("button");
-        more.type = "button";
-        more.className = "more";
-        more.textContent = "⋯";
-        more.setAttribute("aria-label", `${fileOf(entry.name)} 메뉴`);
-        more.addEventListener("click", () => openItemMenu(entry.name));
-        item.append(more);
-      }
-      return item;
-    }),
-  );
-  const loaded = state.source === "remote" ? state.connected : state.local.chosen;
+  const remote = state.source === "remote";
+  const manageable = remote && connectedServers().length > 0;
+  // 원격의 전체 영상은 서버별로 묶고, 묶음마다 연결 상태를 보인다(한 서버가 실패해도 나머지는 보인다).
+  const grouped = remote && !currentPlaylist() && state.servers.length > 0;
+  const items = grouped
+    ? state.servers.flatMap((server) => {
+        const own = entries.filter((e) => e.server === server.url);
+        return [serverHeader(server, own.length), ...own.map((e) => videoItem(e, manageable))];
+      })
+    : entries.map((e) => videoItem(e, manageable));
+  list.replaceChildren(...items);
+  const loaded = remote ? connectedServers().length > 0 : state.local.chosen;
   let message = "";
   if (loaded && entries.length === 0) {
     message = state.query.trim()
@@ -810,19 +1021,40 @@ function paragraph(text, className = "") {
   return p;
 }
 
-function openItemMenu(name) {
+// 만들 곳(연결된 서버)을 고르는 칸. 서버가 하나면 null.
+function serverField() {
+  const servers = connectedServers();
+  if (servers.length < 2) return null;
+  const select = document.createElement("select");
+  select.setAttribute("aria-label", "만들 서버");
+  for (const server of servers) select.append(new Option(server.label, server.url));
+  const current = findVideo(state.current);
+  if (current && servers.some((s) => s.url === current.server)) select.value = current.server;
+  return select;
+}
+
+function chosenServer(select) {
+  return select ? select.value : connectedServers()[0]?.url ?? "";
+}
+
+function openItemMenu(key) {
+  const entry = findVideo(key);
+  if (!entry) return;
+  const { server, name } = entry;
+  const playlists = playlistsOf(server);
   const menu = document.createElement("div");
   menu.className = "sheet-menu";
   menu.append(
-    button("이름 변경", () => openRename(name)),
-    button("폴더로 이동", () => openMove(name)),
+    button("이름 변경", () => openRename(entry)),
+    button("폴더로 이동", () => openMove(entry)),
   );
-  for (const playlist of state.library.playlists) {
+  for (const playlist of playlists) {
     const included = playlist.items.includes(name);
     menu.append(
       button(included ? `‘${playlist.name}’에서 빼기` : `‘${playlist.name}’에 추가`, () =>
         savePlaylists(
-          state.library.playlists.map((p) =>
+          server,
+          playlists.map((p) =>
             p.name !== playlist.name ? p : { name: p.name, items: included ? p.items.filter((i) => i !== name) : [...p.items, name] },
           ),
         ),
@@ -830,18 +1062,19 @@ function openItemMenu(name) {
     );
   }
   const playlist = currentPlaylist();
-  const position = playlist ? playlist.items.indexOf(name) : -1;
+  const position = playlist && playlist.server === server ? playlist.items.indexOf(name) : -1;
   if (playlist && position >= 0) {
     if (position > 0) menu.append(button("재생목록에서 위로", () => reorder(playlist, position, -1)));
     if (position < playlist.items.length - 1) menu.append(button("재생목록에서 아래로", () => reorder(playlist, position, 1)));
   }
-  if (state.library.playlists.length === 0) menu.append(paragraph("재생목록에 넣으려면 먼저 ‘새 재생목록’을 만드세요.", "note muted"));
-  menu.append(button("삭제", () => openDelete(name), "button secondary danger"));
-  const folder = folderOf(name);
-  openSheet(fileOf(name), [...(folder ? [paragraph(folder, "muted")] : []), menu], [cancelButton()]);
+  if (playlists.length === 0) menu.append(paragraph("재생목록에 넣으려면 먼저 ‘새 재생목록’을 만드세요. 재생목록에는 같은 서버의 영상만 넣습니다.", "note muted"));
+  menu.append(button("삭제", () => openDelete(entry), "button secondary danger"));
+  const where = [state.servers.length > 1 ? findServer(server)?.label : "", folderOf(name)].filter(Boolean).join(" · ");
+  openSheet(fileOf(name), [...(where ? [paragraph(where, "muted")] : []), menu], [cancelButton()]);
 }
 
-function openRename(name) {
+function openRename(entry) {
+  const { server, name } = entry;
   const file = fileOf(name);
   const extension = extensionOf(name);
   const input = textField(extension ? file.slice(0, -(extension.length + 1)) : file, "새 이름");
@@ -855,56 +1088,70 @@ function openRename(name) {
       if (newName.includes("/")) return sheetFail("이름에는 / 를 쓸 수 없습니다. 폴더 이동을 쓰세요.");
       const finalFile = hasVideoExtension(newName) ? newName : `${newName}.${extension}`;
       if (!checkRelative(finalFile)) return sheetFail("쓸 수 없는 이름입니다(.으로 시작하는 이름 등).");
-      mutate(API.rename, "POST", { name, newName }, { moved: { from: name, to: joinName(folderOf(name), finalFile) } });
+      const to = keyOf(server, joinName(folderOf(name), finalFile));
+      mutate(server, API.rename, "POST", { name, newName }, { moved: { from: entry.key, to } });
     },
   );
 }
 
-function openMove(name) {
+function openMove(entry) {
+  const { server, name } = entry;
+  const folders = foldersOf(server);
   const select = document.createElement("select");
   select.setAttribute("aria-label", "옮길 폴더");
   select.append(new Option("(최상위 폴더)", ""));
-  for (const folder of state.library.folders) select.append(new Option(folder, folder));
+  for (const folder of folders) select.append(new Option(folder, folder));
   select.value = folderOf(name);
   openSheet(
     "폴더로 이동",
-    [paragraph(fileOf(name)), select, ...(state.library.folders.length === 0 ? [paragraph("하위 폴더가 없습니다. ‘새 폴더’로 먼저 만드세요.", "note muted")] : [])],
+    [paragraph(fileOf(name)), select, ...(folders.length === 0 ? [paragraph("하위 폴더가 없습니다. ‘새 폴더’로 먼저 만드세요.", "note muted")] : [])],
     [cancelButton(), submitButton("이동")],
     () => {
       const folder = select.value;
       if (folder === folderOf(name)) return sheetFail("이미 이 폴더에 있습니다.");
-      mutate(API.move, "POST", { name, folder }, { moved: { from: name, to: joinName(folder, fileOf(name)) } });
+      const to = keyOf(server, joinName(folder, fileOf(name)));
+      mutate(server, API.move, "POST", { name, folder }, { moved: { from: entry.key, to } });
     },
   );
 }
 
-function openDelete(name) {
+function openDelete(entry) {
   openSheet(
     "영상 삭제",
-    [paragraph(`‘${fileOf(name)}’을(를) Mac 의 휴지통으로 옮깁니다. 타임라인 파일도 함께 옮기고 재생목록에서 뺍니다.`)],
+    [paragraph(`‘${fileOf(entry.name)}’을(를) Mac 의 휴지통으로 옮깁니다. 타임라인 파일도 함께 옮기고 재생목록에서 뺍니다.`)],
     [cancelButton(), submitButton("삭제", "button primary-danger")],
-    () => mutate(API.delete, "POST", { name }),
+    () => mutate(entry.server, API.delete, "POST", { name: entry.name }),
   );
 }
 
 function openNewFolder() {
+  const where = serverField();
   const input = textField("", "예: 강의/1주차");
-  openSheet("새 폴더", [input, paragraph("영상 폴더 아래에 만듭니다. / 로 하위 폴더를 함께 만들 수 있습니다.", "note muted")], [cancelButton(), submitButton("만들기")], () => {
-    const folder = input.value.trim().replace(/^\/+|\/+$/g, "");
-    if (!folder) return sheetFail("폴더 이름을 입력하세요.");
-    if (!checkRelative(folder)) return sheetFail("쓸 수 없는 폴더 이름입니다(빈 조각, .으로 시작하는 조각 등).");
-    if (state.library.folders.includes(folder)) return sheetFail("이미 있는 폴더입니다.");
-    mutate(API.folders, "POST", { folder });
-  });
+  openSheet(
+    "새 폴더",
+    [...(where ? [where] : []), input, paragraph("영상 폴더 아래에 만듭니다. / 로 하위 폴더를 함께 만들 수 있습니다.", "note muted")],
+    [cancelButton(), submitButton("만들기")],
+    () => {
+      const server = chosenServer(where);
+      const folder = input.value.trim().replace(/^\/+|\/+$/g, "");
+      if (!folder) return sheetFail("폴더 이름을 입력하세요.");
+      if (!checkRelative(folder)) return sheetFail("쓸 수 없는 폴더 이름입니다(빈 조각, .으로 시작하는 조각 등).");
+      if (foldersOf(server).includes(folder)) return sheetFail("이미 있는 폴더입니다.");
+      mutate(server, API.folders, "POST", { folder });
+    },
+  );
 }
 
 function openNewPlaylist() {
+  const where = serverField();
   const input = textField("", "재생목록 이름");
-  openSheet("새 재생목록", [input], [cancelButton(), submitButton("만들기")], () => {
+  openSheet("새 재생목록", [...(where ? [where] : []), input], [cancelButton(), submitButton("만들기")], () => {
+    const server = chosenServer(where);
     const name = input.value.trim();
     if (!name) return sheetFail("재생목록 이름을 입력하세요.");
-    if (state.library.playlists.some((p) => p.name === name)) return sheetFail("같은 이름의 재생목록이 있습니다.");
-    savePlaylists([...state.library.playlists, { name, items: [] }], name);
+    const playlists = playlistsOf(server);
+    if (playlists.some((p) => p.name === name)) return sheetFail("같은 이름의 재생목록이 있습니다.");
+    savePlaylists(server, [...playlists, { name, items: [] }], keyOf(server, name));
   });
 }
 
@@ -915,7 +1162,7 @@ function openDeletePlaylist() {
     "재생목록 삭제",
     [paragraph(`‘${playlist.name}’ 재생목록을 삭제합니다. 영상 파일은 그대로 남습니다.`)],
     [cancelButton(), submitButton("삭제", "button primary-danger")],
-    () => savePlaylists(state.library.playlists.filter((p) => p.name !== playlist.name), ""),
+    () => savePlaylists(playlist.server, playlistsOf(playlist.server).filter((p) => p.name !== playlist.name), ""),
   );
 }
 
@@ -923,15 +1170,54 @@ function reorder(playlist, index, delta) {
   const items = [...playlist.items];
   const [item] = items.splice(index, 1);
   items.splice(index + delta, 0, item);
-  savePlaylists(state.library.playlists.map((p) => (p.name === playlist.name ? { name: p.name, items } : p)));
+  savePlaylists(playlist.server, playlistsOf(playlist.server).map((p) => (p.name === playlist.name ? { name: p.name, items } : p)));
 }
 
-function savePlaylists(playlists, select) {
-  return mutate(API.playlists, "PUT", { playlists }, {
+// 한 서버의 재생목록 전체를 저장한다(서버에는 이름과 항목만 보낸다).
+function savePlaylists(server, playlists, select) {
+  const body = playlists.map((p) => ({ name: p.name, items: p.items }));
+  return mutate(server, API.playlists, "PUT", { playlists: body }, {
     done: () => {
       if (select !== undefined) state.playlist = select;
     },
   });
+}
+
+// ---------- 반쯤 접힘(듀오) 배치 ----------
+
+// 접히면 위 절반 = 영상과 타임라인 한 줄, 아래 절반 = 목록·목차·스크립트 탭. 접힌 선 근처는 비운다.
+function setFolded(folded) {
+  if (state.folded === folded) return;
+  state.folded = folded;
+  if (folded && state.duoTab !== "list") setTimelineTab(state.duoTab);
+  renderAll();
+}
+
+function availableDuoTabs() {
+  const entry = findVideo(state.current);
+  return { list: true, chapters: Boolean(entry?.timeline.length), script: Boolean(entry?.script.length) };
+}
+
+function renderDuo() {
+  app.classList.toggle("folded", state.folded);
+  duoTabs.hidden = !state.folded;
+  if (!state.folded) return;
+  const available = availableDuoTabs();
+  if (!available[state.duoTab]) state.duoTab = "list";
+  app.dataset.duoTab = state.duoTab;
+  for (const element of duoTabs.querySelectorAll("[data-duo-tab]")) {
+    const tab = element.dataset.duoTab;
+    element.setAttribute("aria-pressed", String(tab === state.duoTab));
+    element.disabled = !available[tab];
+  }
+}
+
+function setDuoTab(tab) {
+  if (!DUO_TABS.includes(tab) || !availableDuoTabs()[tab]) return;
+  state.duoTab = tab;
+  if (tab !== "list") setTimelineTab(tab);
+  renderDuo();
+  if (tab === "script") revealScriptLine(true);
 }
 
 // ---------- 소스 전환 ----------
@@ -946,12 +1232,27 @@ function setSource(source) {
   state.query = "";
   search.value = "";
   state.library = emptyLibrary();
-  state.connected = false;
+  state.servers = [];
   state.local = { files: new Map(), timelines: new Map(), chosen: false, label: "" };
   store(STORAGE.source, source);
   showStatus("");
   renderAll();
-  if (source === "remote" && state.server) connect(state.server);
+  if (source === "remote") connectConfigured();
+}
+
+// 원격 서버 주소: 보드 설정(글자 설정)이 있으면 그것, 없으면(옛 보드) 화면에서 입력해 저장한 값.
+function configuredServers() {
+  const text = serversFromSettings() ? textSetting(SERVERS_SETTING) : stored(STORAGE.server);
+  return parseServers(text ?? "");
+}
+
+function connectConfigured() {
+  const { servers, rejected } = configuredServers();
+  if (serversFromSettings()) serverInput.value = servers.join("\n");
+  connectAll(servers);
+  if (rejected.length) {
+    showStatus(`피스 설정의 주소 ${rejected.length}개를 쓰지 않습니다: ${rejected.map((r) => `${r.item} (${r.error})`).join(", ")}`, "error");
+  }
 }
 
 // ---------- 이벤트 ----------
@@ -962,23 +1263,30 @@ for (const element of document.querySelectorAll("[data-source]")) {
 
 serverForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  if (state.busy) return;
-  let server;
-  try {
-    server = normalizeServer(serverInput.value);
-  } catch (error) {
-    showStatus(error.message, "error");
+  if (state.busy || serversFromSettings()) return;
+  const { servers, rejected } = parseServers(serverInput.value);
+  if (rejected.length) {
+    showStatus(`${rejected[0].error}: ${rejected[0].item}`, "error");
     return;
   }
-  serverInput.value = server;
+  serverInput.value = servers.join("\n");
+  store(STORAGE.server, servers.join("\n"));
   unload();
   state.current = null;
   state.playlist = "";
-  connect(server);
+  connectAll(servers);
+});
+
+// 주소 칸: 엔터는 연결, 시프트+엔터는 줄바꿈.
+serverInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    serverForm.requestSubmit();
+  }
 });
 
 refreshButton.addEventListener("click", () => {
-  if (state.server && !state.busy) connect(state.server);
+  if (state.servers.length && !state.busy) connectAll(state.servers.map((s) => s.url));
 });
 
 search.addEventListener("input", () => {
@@ -995,6 +1303,10 @@ $("new-folder").addEventListener("click", openNewFolder);
 $("new-playlist").addEventListener("click", openNewPlaylist);
 deletePlaylistButton.addEventListener("click", openDeletePlaylist);
 pipButton.addEventListener("click", togglePip);
+
+for (const element of duoTabs.querySelectorAll("[data-duo-tab]")) {
+  element.addEventListener("click", () => setDuoTab(element.dataset.duoTab));
+}
 
 for (const element of timelineTabs.querySelectorAll("[data-timeline-tab]")) {
   element.addEventListener("click", () => setTimelineTab(element.dataset.timelineTab));
@@ -1056,20 +1368,35 @@ video.addEventListener("enterpictureinpicture", renderPip);
 video.addEventListener("leavepictureinpicture", renderPip);
 video.addEventListener("webkitpresentationmodechanged", renderPip);
 
-window.addEventListener("piece-settings-change", renderList);
+// 보드가 설정을 바꾸면 다시 그린다. 서버 주소(글자 설정)가 바뀌었으면 다시 연결한다.
+let lastServersSetting = textSetting(SERVERS_SETTING);
+window.addEventListener("piece-settings-change", () => {
+  const value = textSetting(SERVERS_SETTING);
+  if (value !== lastServersSetting) {
+    lastServersSetting = value;
+    if (state.source === "remote") {
+      const before = state.servers.map((s) => s.url).join("\n");
+      const after = configuredServers().servers.join("\n");
+      if (before !== after || value === null) {
+        unload();
+        state.current = null;
+        state.playlist = "";
+        connectConfigured();
+        return;
+      }
+    }
+  }
+  renderAll();
+});
+
+// 반쯤 접힘: 보드가 window.pieceHalfFolded 를 바꾸고 piece-posture-change 를 보낸다.
+window.addEventListener("piece-posture-change", () => setFolded(window.pieceHalfFolded === true));
 
 // ---------- 시작 ----------
 
 state.source = stored(STORAGE.source) === "local" ? "local" : "remote";
 state.timelineTab = TIMELINE_TABS.includes(stored(STORAGE.timelineTab)) ? stored(STORAGE.timelineTab) : "chapters";
-const savedServer = stored(STORAGE.server);
-if (savedServer) {
-  try {
-    state.server = normalizeServer(savedServer);
-    serverInput.value = state.server;
-  } catch {
-    state.server = "";
-  }
-}
+state.folded = window.pieceHalfFolded === true;
+serverInput.value = configuredServers().servers.join("\n");
 renderAll();
-if (state.source === "remote" && state.server) connect(state.server);
+if (state.source === "remote") connectConfigured();

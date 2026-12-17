@@ -24,13 +24,15 @@ use std::{cell::RefCell, rc::Rc};
 use video_player::{
     PieceSettings, VideoPlayerState, actions,
     config::{TTS_ENGINES, VIDEO_SIZES, keys},
-    protocol::ShareState,
+    protocol::{MAX_SERVERS, ShareState},
     tools::ToolCommand,
 };
 
 const MIN_WIDTH: f64 = 520.0;
 const MIN_HEIGHT: f64 = 360.0;
 const LABEL_WIDTH: f64 = 130.0;
+/// 원격 서버 주소 칸 높이(세 줄쯤).
+const REMOTE_HEIGHT: f64 = 54.0;
 const TTS_DEVICES: [&str; 2] = ["cpu", "mps"];
 /// 장치(cpu/mps)를 고를 수 있는 엔진. Supertonic(ONNX, CPU)과 Qwen3-TTS(MLX, Apple GPU)는
 /// 장치가 정해져 있어 `ttsDevice` 를 쓰지 않는다.
@@ -60,7 +62,7 @@ impl TextSetting {
                 .map(|path| path.display().to_string())
                 .unwrap_or_default(),
             keys::SHARE_PORT => settings.share_port.to_string(),
-            keys::REMOTE_SERVER => settings.remote_server.clone().unwrap_or_default(),
+            keys::REMOTE_SERVER => settings.remote_servers.join("\n"),
             keys::TTS_SPEED => settings.tts_speed.clone(),
             keys::TTS_VOICE => settings.tts_voice.clone(),
             _ => String::new(),
@@ -267,7 +269,23 @@ impl SettingsSurface {
         let server_message = wrapping("", mtm);
         server_message.setTextColor(Some(&NSColor::secondaryLabelColor()));
         // 원격·재생
+        // 여러 줄 입력: 줄바꿈(⌥↩)·쉼표·공백으로 서버를 나눈다.
         let remote = text_field("https://기기.테일넷.ts.net:8443", None, mtm);
+        remote.setUsesSingleLineMode(false);
+        remote.setLineBreakMode(NSLineBreakMode::ByCharWrapping);
+        if let Some(cell) = remote.cell() {
+            cell.setWraps(true);
+            cell.setScrollable(false);
+        }
+        remote
+            .heightAnchor()
+            .constraintEqualToConstant(REMOTE_HEIGHT)
+            .setActive(true);
+        let remote_hint = secondary_label(
+            &format!("여러 서버는 줄바꿈(⌥↩)·쉼표·공백으로 나눕니다. 최대 {MAX_SERVERS}개"),
+            11.0,
+            mtm,
+        );
         let autoplay = NSButton::new(mtm);
         autoplay.setButtonType(objc2_app_kit::NSButtonType::Switch);
         autoplay.setTitle(&ns("영상이 끝나면 목록의 다음 영상 재생"));
@@ -326,6 +344,7 @@ impl SettingsSurface {
             Retained::into_super(row("", &[&server_message], mtm)),
             Retained::into_super(Retained::into_super(section("원격 서버", mtm))),
             Retained::into_super(row("서버 주소", &[&remote], mtm)),
+            Retained::into_super(row("", &[&remote_hint], mtm)),
             Retained::into_super(Retained::into_super(section("재생", mtm))),
             Retained::into_super(row("", &[&autoplay], mtm)),
             Retained::into_super(Retained::into_super(section("영상 생성 옵션", mtm))),
