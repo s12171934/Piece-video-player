@@ -319,6 +319,9 @@ pub unsafe extern "C" fn peace_piece_runtime_background_start(
     if fs::create_dir_all(&root).is_err() {
         return 0;
     }
+    // 피스를 업데이트하면 보드는 백그라운드만 다시 띄운다. 화면을 열지 않아도 스킬이 새 버전이 되도록 여기서도 푼다.
+    // 실패해도 공유 서버는 띄운다(화면을 열면 오류가 설정 화면에 보인다).
+    let _ = video_player::tools::install_skill(&root);
     let Some(id) = next_id() else {
         return 0;
     };
