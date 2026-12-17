@@ -10,7 +10,7 @@
   <script src="player.js" defer></script>
 </head>
 <body>
-  <main class="app">
+  <main id="app" class="app" data-duo-tab="list">
     <header class="toolbar">
       <div class="heading">
         <h1>Video Player</h1>
@@ -24,11 +24,12 @@
 
     <section id="remote-panel" class="source-panel" aria-label="원격 서버">
       <form id="server-form" class="server-form" novalidate>
-        <input id="server-input" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
-               placeholder="https://기기.테일넷.ts.net:포트" aria-label="서버 주소">
+        <textarea id="server-input" rows="2" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+                  placeholder="https://기기.테일넷.ts.net:포트" aria-label="서버 주소(여러 개는 줄바꿈·쉼표로 구분)"></textarea>
         <button type="submit" class="button" id="connect">연결</button>
       </form>
-      <p class="note muted">Mac 보드의 Video Player 설정에 나오는 공유 주소를 입력하세요. iPhone 에서 Tailscale 이 연결돼 있어야 합니다.</p>
+      <p id="server-note" class="note muted">Mac 보드의 Video Player 설정에 나오는 공유 주소를 입력하세요. 여러 Mac 이면 줄바꿈이나 쉼표로 나눠 최대 8개까지 넣습니다. iPhone 에서 Tailscale 이 연결돼 있어야 합니다.</p>
+      <p id="settings-note" class="note muted" hidden>원격 서버 주소는 보드의 피스 설정(Video Player → 원격 서버 주소)에서 바꿉니다. iPhone 에서 Tailscale 이 연결돼 있어야 합니다.</p>
     </section>
 
     <section id="local-panel" class="source-panel" aria-label="이 기기" hidden>
@@ -54,7 +55,14 @@
 
       <div class="now-playing">
         <p id="now-title" class="now-title" hidden></p>
+        <p id="now-line" class="now-line" aria-live="off"></p>
         <button type="button" id="pip" class="button secondary small" hidden disabled>PiP</button>
+      </div>
+
+      <div id="duo-tabs" class="segmented duo-tabs" role="group" aria-label="아래 화면">
+        <button type="button" data-duo-tab="list" aria-pressed="true">목록</button>
+        <button type="button" data-duo-tab="chapters" aria-pressed="false">목차</button>
+        <button type="button" data-duo-tab="script" aria-pressed="false">스크립트</button>
       </div>
 
       <section id="timeline-section" class="timeline" aria-labelledby="timeline-title" hidden>

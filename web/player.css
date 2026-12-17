@@ -8,6 +8,9 @@
   --danger: #ff3b30;
   --error-bg: #fff0ef;
   --gutter: max(16px, env(safe-area-inset-left));
+  /* 반쯤 접힘: 접힌 선 위아래로 비워 둘 높이와 아래 절반 탭 줄 높이. */
+  --hinge: 32px;
+  --duo-tabs: 48px;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -108,7 +111,22 @@ input[type="url"], input[type="text"], input[type="search"], select {
   font: inherit;
 }
 
-.server-form input { flex: 1 1 auto; }
+.server-form { align-items: flex-start; }
+.server-form textarea {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  max-height: 140px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--background);
+  color: inherit;
+  font: inherit;
+  font-size: 15px;
+  line-height: 1.35;
+  resize: vertical;
+}
 
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
@@ -254,6 +272,23 @@ video { width: 100%; height: 100%; background: #000000; }
 
 .videos li { display: flex; align-items: stretch; }
 
+/* 원격 서버 묶음 머리글: 서버 이름과 연결 상태. */
+.videos li.group {
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 14px 6px;
+  background: var(--surface);
+  font-size: 14px;
+}
+.videos .group-name { flex: none; font-weight: 700; }
+.videos .group-detail {
+  min-width: 0;
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.videos .group-detail.error { color: var(--danger); }
+
 .videos .item {
   flex: 1 1 auto;
   min-width: 0;
@@ -325,4 +360,104 @@ video { width: 100%; height: 100%; background: #000000; }
     max-height: calc(100vh - 24px);
     overflow-y: auto;
   }
+}
+
+/* ---------- 반쯤 접힘(듀오) ----------
+   위 절반: 영상과 타임라인 한 줄. 아래 절반: 목록·목차·스크립트 탭.
+   접힌 선(화면 가운데) 위아래 --hinge/2 는 조작부 없이 비운다. */
+
+.now-line, .duo-tabs { display: none; }
+
+.app.folded {
+  --half: calc(50dvh - var(--hinge) / 2);
+  display: block;
+  height: 100dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: calc(var(--half) + var(--hinge) + var(--duo-tabs) + 8px) var(--gutter) max(12px, env(safe-area-inset-bottom));
+}
+
+.app.folded > * + * { margin-top: 12px; }
+.app.folded > .stage-column { margin-top: 0; }
+
+.app.folded .stage-column {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  height: var(--half);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 6px;
+  padding: max(8px, env(safe-area-inset-top)) var(--gutter) 6px;
+  background: var(--background);
+}
+
+.app.folded .stage { aspect-ratio: auto; min-height: 0; height: 100%; }
+.app.folded video { object-fit: contain; }
+.app.folded .now-title { display: none; }
+.app.folded .now-playing { min-height: 32px; }
+
+.app.folded .now-line {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: 14px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.app.folded .duo-tabs {
+  display: flex;
+  position: fixed;
+  top: calc(var(--half) + var(--hinge));
+  left: var(--gutter);
+  right: var(--gutter);
+  z-index: 2;
+  height: calc(var(--duo-tabs) - 8px);
+}
+.app.folded .duo-tabs button { flex: 1 1 0; }
+.app.folded .duo-tabs button:disabled { opacity: 0.4; }
+
+/* 접힌 선 자리: 위 절반과 아래 절반 사이를 배경으로 덮어 스크롤되는 목록이 비치지 않게 한다. */
+.app.folded::before {
+  content: "";
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: var(--half);
+  height: calc(var(--hinge) + var(--duo-tabs));
+  z-index: 1;
+  background: var(--background);
+}
+
+/* 목록 탭: 타임라인은 숨긴다. 목차·스크립트 탭: 목록 쪽을 숨기고 타임라인이 아래 절반을 채운다. */
+.app.folded[data-duo-tab="list"] .timeline { display: none; }
+.app.folded:not([data-duo-tab="list"]) > :not(.stage-column) { display: none; }
+.app.folded:not([data-duo-tab="list"]) .duo-tabs { display: flex; }
+
+.app.folded .timeline {
+  position: fixed;
+  top: calc(var(--half) + var(--hinge) + var(--duo-tabs));
+  bottom: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0 var(--gutter) max(12px, env(safe-area-inset-bottom));
+}
+.app.folded .timeline-head { display: none; }
+/* 목록 자체가 스크롤한다(스크립트는 지금 문장으로 자동 스크롤). */
+.app.folded .timeline .chapters {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
