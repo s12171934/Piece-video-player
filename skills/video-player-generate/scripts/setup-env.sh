@@ -104,8 +104,35 @@ fi
 
 if ! melo_installed; then
   echo "== MeloTTS 설치(PyTorch 포함, 수 GB 를 내려받습니다)"
-  uv pip install --python "$PY" pip setuptools wheel
+  uv pip install --python "$PY" pip "setuptools<81" wheel
   uv pip install --python "$PY" "melotts @ $MELOTTS_SOURCE"
+fi
+
+# librosa 가 pkg_resources 를 쓰는데 setuptools 81 부터 빠졌다. 이미 만든 환경도 고친다.
+if ! "$PY" -c "import pkg_resources" >/dev/null 2>&1; then
+  echo "== setuptools 81 미만으로 맞추기(pkg_resources)"
+  uv pip install --python "$PY" "setuptools<81"
+fi
+
+# MeloTTS 는 일본어용 mecab-python3(폴더 MeCab)와 한국어 g2pkk 용 python-mecab-ko(폴더 mecab)를 함께 쓴다.
+# macOS 는 대소문자를 구분하지 않아 같은 site-packages 에 두면 한 폴더로 겹쳐 둘 다 깨진다.
+# python-mecab-ko 는 따로 설치하고 .pth 로 경로만 더한다(import 는 대소문자를 정확히 비교하므로 경로가 다르면 구분된다).
+mecab_ok() {
+  "$PY" -c "import MeCab, mecab; MeCab.Tagger; mecab.MeCab" >/dev/null 2>&1
+}
+if ! mecab_ok; then
+  echo "== 한국어·일본어 형태소 분석기 분리 설치(mecab)"
+  MECAB_KO="$ENV_DIR/mecab-ko"
+  SITE="$("$PY" -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")"
+  # 겹친 폴더를 지우고 mecab-python3 를 다시 깐다(먼저 지우지 않으면 python-mecab-ko 제거가 MeCab 파일을 지운다).
+  uv pip uninstall --python "$PY" python-mecab-ko >/dev/null 2>&1 || true
+  rm -rf "$SITE/MeCab" "$SITE/mecab"
+  MECAB3_VER="$("$PY" -c "import importlib.metadata as m; print(m.version('mecab-python3'))" 2>/dev/null || echo "")"
+  uv pip install --python "$PY" --reinstall "mecab-python3${MECAB3_VER:+==$MECAB3_VER}" python-mecab-ko-dic
+  rm -rf "$MECAB_KO"
+  uv pip install --python "$PY" --no-deps --target "$MECAB_KO" python-mecab-ko
+  echo "$MECAB_KO" > "$SITE/video_player_mecab_ko.pth"
+  if ! mecab_ok; then echo "mecab 설치를 확인하지 못했습니다." >&2; exit 1; fi
 fi
 
 if ! unidic_ready; then
