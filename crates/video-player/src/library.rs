@@ -4,7 +4,7 @@
 //! - 영상 옆 `<파일 이름>.timeline.json` 은 타임라인이다. 이름 변경·이동·삭제 때 함께 옮긴다.
 //! - 재생목록은 기능 데이터 폴더의 `playlists.json` 에 둔다. 이름 변경·이동·삭제를 따라 고친다.
 
-use crate::protocol::{Chapter, Library, LibraryVideo, Playlist, TimelineFile};
+use crate::protocol::{Chapter, Library, LibraryVideo, Playlist, ScriptLine, TimelineFile};
 use std::{
     collections::HashSet,
     fs,
@@ -37,6 +37,8 @@ pub struct VideoEntry {
     pub size: u64,
     pub modified: u64,
     pub timeline: Vec<Chapter>,
+    /// 스크립트 타임라인(문장 단위).
+    pub script: Vec<ScriptLine>,
 }
 
 impl VideoEntry {
@@ -64,6 +66,7 @@ impl VideoEntry {
             size: self.size,
             modified: self.modified,
             timeline: self.timeline.clone(),
+            script: self.script.clone(),
         }
     }
 }
@@ -130,6 +133,7 @@ pub fn scan_folder(root: &Path) -> Result<FolderScan, String> {
                 pending.push((path, depth + 1));
             } else if kind.is_file() && is_video(&path) {
                 let metadata = entry.metadata().ok();
+                let timeline = read_timeline_file(&path);
                 scan.videos.push(VideoEntry {
                     name: relative_name(root, &path),
                     size: metadata.as_ref().map_or(0, fs::Metadata::len),
@@ -137,7 +141,8 @@ pub fn scan_folder(root: &Path) -> Result<FolderScan, String> {
                         .and_then(|m| m.modified().ok())
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map_or(0, |d| d.as_secs()),
-                    timeline: read_timeline(&path),
+                    timeline: timeline.chapters,
+                    script: timeline.script,
                     location: VideoLocation::File(path),
                 });
             }
@@ -183,21 +188,38 @@ pub fn timeline_path(video: &Path) -> PathBuf {
     video.with_file_name(name)
 }
 
-/// 타임라인 파일을 읽는다. 없거나 형식이 틀리면 빈 목록. 시간순으로 정렬하고 음수·NaN 은 뺀다.
-pub fn read_timeline(video: &Path) -> Vec<Chapter> {
-    let Ok(text) = fs::read_to_string(timeline_path(video)) else {
-        return Vec::new();
+/// 타임라인 파일을 읽는다. 없거나 형식이 틀리면 빈 내용. 목차·스크립트 모두 시간순으로 정렬하고
+/// 음수·NaN·빈 제목/문장은 뺀다.
+pub fn read_timeline_file(video: &Path) -> TimelineFile {
+    let Some(file) = fs::read_to_string(timeline_path(video))
+        .ok()
+        .and_then(|text| serde_json::from_str::<TimelineFile>(&text).ok())
+    else {
+        return TimelineFile::default();
     };
-    let Ok(file) = serde_json::from_str::<TimelineFile>(&text) else {
-        return Vec::new();
-    };
+    let valid = |time: f64, text: &str| time.is_finite() && time >= 0.0 && !text.trim().is_empty();
     let mut chapters: Vec<Chapter> = file
         .chapters
         .into_iter()
-        .filter(|c| c.time.is_finite() && c.time >= 0.0 && !c.title.trim().is_empty())
+        .filter(|c| valid(c.time, &c.title))
         .collect();
     chapters.sort_by(|a, b| a.time.total_cmp(&b.time));
-    chapters
+    let mut script: Vec<ScriptLine> = file
+        .script
+        .into_iter()
+        .filter(|line| valid(line.time, &line.text))
+        .collect();
+    script.sort_by(|a, b| a.time.total_cmp(&b.time));
+    TimelineFile {
+        version: file.version,
+        chapters,
+        script,
+    }
+}
+
+/// 목차만 읽는다.
+pub fn read_timeline(video: &Path) -> Vec<Chapter> {
+    read_timeline_file(video).chapters
 }
 
 /// 상대 경로를 검사한다: 빈 조각, `.`·`..`, 숨김 조각, 절대 경로, NUL·역슬래시는 거절한다.
@@ -450,7 +472,8 @@ mod tests {
         }
         fs::write(
             root.join("a.mov.timeline.json"),
-            r#"{"chapters":[{"time":5,"title":"둘"},{"time":0,"title":"하나"},{"time":-1,"title":"x"}]}"#,
+            r#"{"version":2,"chapters":[{"time":5,"title":"둘"},{"time":0,"title":"하나"},{"time":-1,"title":"x"}],
+                "script":[{"time":2.5,"text":"둘째 문장."},{"time":0,"text":"첫 문장."},{"time":1,"text":" "}]}"#,
         )
         .unwrap();
         let scan = scan_folder(&root).unwrap();
@@ -464,6 +487,16 @@ mod tests {
             .map(|c| c.title.as_str())
             .collect();
         assert_eq!(titles, ["하나", "둘"]);
+        let lines: Vec<_> = scan.videos[0]
+            .script
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(lines, ["첫 문장.", "둘째 문장."]);
+        assert!(
+            scan.videos[1].script.is_empty(),
+            "버전 1 이나 파일 없음은 빈 스크립트"
+        );
         assert_eq!(scan.videos[2].folder(), "sub");
         assert_eq!(scan.videos[2].file_name(), "c.m4v");
         assert!(scan_folder(&root.join("missing")).is_err());

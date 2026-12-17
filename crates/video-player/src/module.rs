@@ -449,6 +449,7 @@ impl Target {
                         size: video.size,
                         modified: video.modified,
                         timeline: video.timeline.clone(),
+                        script: video.script.clone(),
                     })
                     .collect();
                 // 서버가 확장자를 붙였을 수 있다: 같은 폴더에서 새 이름으로 시작하는 항목을 찾는다.

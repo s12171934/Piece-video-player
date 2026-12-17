@@ -29,17 +29,33 @@ pub struct Chapter {
     pub title: String,
 }
 
+/// 스크립트 타임라인의 한 줄: 내레이션 한 문장이 시작하는 시각(초)과 그 문장.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScriptLine {
+    pub time: f64,
+    pub text: String,
+}
+
 /// 영상 옆 `<파일 이름>.timeline.json` 의 내용. 영상 생성 스킬이 만든다.
+///
+/// - `chapters`: 슬라이드(장면) 제목으로 나눈 짧은 목차.
+/// - `script`: 내레이션 문장 단위 타임라인(대본). 없으면 빈 목록(버전 1 파일과 호환).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimelineFile {
     #[serde(default = "timeline_version")]
     pub version: u32,
+    #[serde(default)]
     pub chapters: Vec<Chapter>,
+    #[serde(default)]
+    pub script: Vec<ScriptLine>,
 }
 
 fn timeline_version() -> u32 {
-    1
+    TIMELINE_VERSION
 }
+
+/// 스킬이 쓰는 타임라인 파일 버전. 2 부터 `script` 가 있다(읽기는 1 도 받는다).
+pub const TIMELINE_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +67,9 @@ pub struct LibraryVideo {
     pub modified: u64,
     #[serde(default)]
     pub timeline: Vec<Chapter>,
+    /// 스크립트 타임라인(문장 단위). 없으면 빈 목록.
+    #[serde(default)]
+    pub script: Vec<ScriptLine>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

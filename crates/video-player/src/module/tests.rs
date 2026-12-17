@@ -256,6 +256,10 @@ fn remote_source_uses_server_api() {
                 time: 1.5,
                 title: "도입".into(),
             }],
+            script: vec![protocol::ScriptLine {
+                time: 1.5,
+                text: "안녕하세요.".into(),
+            }],
         }],
         folders: vec!["모음".into()],
         playlists: Vec::new(),
@@ -280,6 +284,7 @@ fn remote_source_uses_server_api() {
         VideoLocation::Url("https://mac.t.ts.net:8443/videos/a%20b.mp4".into())
     );
     assert_eq!(video.timeline[0].title, "도입");
+    assert_eq!(video.script[0].text, "안녕하세요.");
 
     module
         .handle_action(invoke(actions::DELETE_VIDEO, text("a b.mp4")))

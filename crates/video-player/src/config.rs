@@ -16,19 +16,25 @@ pub mod keys {
     pub const REMOTE_SERVER: &str = "remoteServer";
     /// 영상이 끝나면 다음 영상을 재생한다. iOS `ios.web.settings` 와 같은 키다.
     pub const AUTOPLAY_NEXT: &str = "autoplayNext";
-    /// 영상 생성 스킬: MeloTTS 말하기 속도(0.5~2.0).
+    /// 영상 생성 스킬: TTS 엔진(`super::TTS_ENGINES` 중 하나).
+    pub const TTS_ENGINE: &str = "ttsEngine";
+    /// 영상 생성 스킬: 엔진의 목소리 이름. 비우면 엔진 기본 목소리.
+    pub const TTS_VOICE: &str = "ttsVoice";
+    /// 영상 생성 스킬: 말하기 속도(0.5~2.0).
     pub const TTS_SPEED: &str = "ttsSpeed";
-    /// 영상 생성 스킬: MeloTTS 장치(`cpu` 또는 `mps`).
+    /// 영상 생성 스킬: 연산 장치(`cpu` 또는 `mps`). 장치를 고를 수 없는 엔진은 무시한다.
     pub const TTS_DEVICE: &str = "ttsDevice";
     /// 영상 생성 스킬: 출력 해상도(`가로x세로`, 예: 1920x1080).
     pub const VIDEO_SIZE: &str = "videoSize";
 
-    pub const ALL: [&str; 8] = [
+    pub const ALL: [&str; 10] = [
         FOLDER,
         SHARE_TAILSCALE,
         SHARE_PORT,
         REMOTE_SERVER,
         AUTOPLAY_NEXT,
+        TTS_ENGINE,
+        TTS_VOICE,
         TTS_SPEED,
         TTS_DEVICE,
         VIDEO_SIZE,
@@ -36,6 +42,15 @@ pub mod keys {
 }
 
 pub const DEFAULT_SHARE_PORT: u16 = 8443;
+/// 영상 생성 스킬이 지원하는 TTS 엔진(`setup-env.sh --engine`, `tts.py --engine` 과 같은 이름).
+/// `(이름, 화면 표시)`. 첫 항목이 기본값이다.
+pub const TTS_ENGINES: [(&str, &str); 4] = [
+    ("melotts", "MeloTTS"),
+    ("supertonic", "Supertonic"),
+    ("kokoro-ko", "Kokoro 한국어(Canora)"),
+    ("qwen3", "Qwen3-TTS (MLX)"),
+];
+pub const DEFAULT_TTS_ENGINE: &str = TTS_ENGINES[0].0;
 pub const DEFAULT_TTS_SPEED: &str = "1.0";
 pub const DEFAULT_TTS_DEVICE: &str = "cpu";
 pub const DEFAULT_VIDEO_SIZE: &str = "1920x1080";
@@ -49,6 +64,9 @@ pub struct PieceSettings {
     pub share_port: u16,
     pub remote_server: Option<String>,
     pub autoplay_next: bool,
+    pub tts_engine: String,
+    /// 비어 있으면 엔진 기본 목소리.
+    pub tts_voice: String,
     pub tts_speed: String,
     pub tts_device: String,
     pub video_size: String,
@@ -62,6 +80,8 @@ impl Default for PieceSettings {
             share_port: DEFAULT_SHARE_PORT,
             remote_server: None,
             autoplay_next: true,
+            tts_engine: DEFAULT_TTS_ENGINE.to_string(),
+            tts_voice: String::new(),
             tts_speed: DEFAULT_TTS_SPEED.to_string(),
             tts_device: DEFAULT_TTS_DEVICE.to_string(),
             video_size: DEFAULT_VIDEO_SIZE.to_string(),
@@ -91,6 +111,12 @@ impl PieceSettings {
                 .unwrap_or(defaults.share_port),
             remote_server: get(keys::REMOTE_SERVER).and_then(|value| normalize_server(&value).ok()),
             autoplay_next: get(keys::AUTOPLAY_NEXT).is_none_or(|value| value != "false"),
+            tts_engine: get(keys::TTS_ENGINE)
+                .filter(|value| is_engine(value))
+                .unwrap_or(defaults.tts_engine),
+            tts_voice: get(keys::TTS_VOICE)
+                .filter(|value| check_voice(value).is_ok())
+                .unwrap_or(defaults.tts_voice),
             tts_speed: get(keys::TTS_SPEED)
                 .filter(|value| parse_speed(value).is_ok())
                 .unwrap_or(defaults.tts_speed),
@@ -125,6 +151,15 @@ impl PieceSettings {
             },
             keys::REMOTE_SERVER if value.is_empty() => String::new(),
             keys::REMOTE_SERVER => normalize_server(value)?,
+            keys::TTS_ENGINE if is_engine(value) => value.to_string(),
+            keys::TTS_ENGINE => {
+                let names: Vec<&str> = TTS_ENGINES.iter().map(|(name, _)| *name).collect();
+                return Err(format!("TTS 엔진은 {} 중 하나여야 함", names.join(", ")));
+            }
+            keys::TTS_VOICE => {
+                check_voice(value)?;
+                value.to_string()
+            }
             keys::TTS_SPEED => {
                 parse_speed(value)?;
                 value.to_string()
@@ -151,6 +186,23 @@ fn parse_speed(value: &str) -> Result<f64, String> {
 }
 
 /// `가로x세로`. 둘 다 짝수(H.264 요구)이고 160~4096 사이여야 한다.
+pub fn is_engine(value: &str) -> bool {
+    TTS_ENGINES.iter().any(|(name, _)| *name == value)
+}
+
+/// 목소리 이름: 비어 있거나 64자 이하의 영문·숫자·`_`·`-`·`.`.
+pub fn check_voice(value: &str) -> Result<(), String> {
+    if value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        Ok(())
+    } else {
+        Err("목소리 이름은 64자 이하의 영문·숫자·_·-·. 만 쓸 수 있음".to_string())
+    }
+}
+
 pub fn parse_size(value: &str) -> Result<(u32, u32), String> {
     let error = || "해상도는 1920x1080 형식(짝수, 160~4096)이어야 함".to_string();
     let (width, height) = value.split_once('x').ok_or_else(error)?;
@@ -213,6 +265,17 @@ mod tests {
         assert_eq!(read.video_size, "1080x1920");
         assert!(PieceSettings::write(&memory, keys::TTS_SPEED, "3").is_err());
         assert!(PieceSettings::write(&memory, keys::VIDEO_SIZE, "1921x1080").is_err());
+        PieceSettings::write(&memory, keys::TTS_ENGINE, "supertonic").unwrap();
+        PieceSettings::write(&memory, keys::TTS_VOICE, "F1").unwrap();
+        let read = PieceSettings::read(&memory);
+        assert_eq!(
+            (read.tts_engine.as_str(), read.tts_voice.as_str()),
+            ("supertonic", "F1")
+        );
+        assert!(PieceSettings::write(&memory, keys::TTS_ENGINE, "say").is_err());
+        assert!(PieceSettings::write(&memory, keys::TTS_VOICE, "a b").is_err());
+        PieceSettings::write(&memory, keys::TTS_VOICE, "").unwrap();
+        assert_eq!(PieceSettings::read(&memory).tts_voice, "");
         PieceSettings::write(&memory, keys::FOLDER, "").unwrap();
         assert_eq!(PieceSettings::read(&memory).folder, None);
     }
