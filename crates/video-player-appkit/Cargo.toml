@@ -1,6 +1,6 @@
 [package]
 name = "video-player-appkit"
-version = "0.0.6"
+version = "0.0.7"
 description = "Video Player 의 AppKit·AVKit 화면 어댑터(메인 화면·설정 화면)"
 edition.workspace = true
 publish.workspace = true
