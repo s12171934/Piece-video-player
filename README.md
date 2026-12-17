@@ -1,29 +1,44 @@
 # Piece-video-player
 
-Peace Piece 보드용 **Video Player** 피스다. 고른 폴더(하위 폴더 포함)의 영상(`mp4`·`m4v`·`mov`)을 목록으로 보여 주고, 선택한 영상을 재생한다. 피스 설정 **다음 영상 자동 재생**(`autoplayNext`, 기본 켜짐)이 켜져 있으면 영상이 끝날 때 목록의 다음 영상을 재생한다.
+Peace Piece 보드용 **Video Player** 피스다. 설정한 영상 폴더(하위 폴더 포함, `mp4`·`m4v`·`mov`)를 사이드바 목록으로 보여 주고 재생한다. 백그라운드 공유 서버를 `tailscale serve` HTTPS 로 테일넷에 열어 다른 Mac 의 보드 앱과 iPhone 앱에서도 목록을 보고 재생·관리할 수 있다. 영상 생성 도구(로컬 MeloTTS + ffmpeg)와 그 스킬을 함께 제공한다.
+
+- 목록: 검색, 재생목록, 폴더 만들기·폴더 이동, 이름 변경, 삭제(휴지통)
+- 재생: PiP, 타임라인(`<영상>.timeline.json`)을 누르면 그 시간으로 이동, 다음 영상 자동 재생
+- 접근 제어: 테일넷만(토큰 없음). 서버는 `127.0.0.1` 에만 바인드하고 공개는 `tailscale serve` 가 맡는다.
 
 | 플랫폼 | 진입점 | 동작 |
 | --- | --- | --- |
-| macOS | `crates/video-player/src/lib.rs` · 런타임 `crates/peace-piece-runtime` | **폴더 선택…**(`NSOpenPanel`)으로 폴더를 고르면 기능 데이터 폴더에 기록해 다음에 열 때 복원한다. 영상 목록은 팝업 버튼, 재생은 AVKit `AVPlayerView`다. |
-| iPhone | `web/index.html` | 별도 빌드 없는 정적 웹 피스. **폴더 선택**(`webkitdirectory`) 또는 **파일 선택**으로 영상을 고르고 `<video>`로 재생한다. 웹 피스는 기기 폴더에 계속 접근할 수 없으므로 화면을 닫으면 다시 골라야 한다. |
+| macOS | 런타임 `crates/peace-piece-runtime` | 메인 화면(사이드바 + `AVPlayerView` + 타임라인), 설정 화면(`runtimeSettings`), 백그라운드 공유 서버(`runtimeBackground`) |
+| iPhone | `web/index.html` | 정적 웹 피스. 원격 서버(공유 HTTPS 주소) 또는 이 기기 파일. 원격 접속에는 보드 변경이 필요하다 — [`docs/board-requests.md`](docs/board-requests.md) |
+
+## 설정
+
+보드가 준 데이터 폴더 아래 `settings/modules/video-player/<key>` 에 둔다(설정 화면에서 바꾼다). 영상 생성 스킬도 같은 값을 읽는다.
+
+| 키 | 뜻 | 기본 |
+| --- | --- | --- |
+| `folder` | 영상 폴더(절대 경로) | 없음 |
+| `shareTailscale` | Tailscale 로 공유 | `false` |
+| `sharePort` | 공유 HTTPS 포트(이 포트의 `tailscale serve` 설정만 만들고 지운다) | `8443` |
+| `remoteServer` | 원격 서버 주소(`https://<기기>.<테일넷>.ts.net:<포트>`) | 없음 |
+| `autoplayNext` | 다음 영상 자동 재생(보드 스위치) | `true` |
+| `ttsSpeed` · `ttsDevice` · `videoSize` | 영상 생성 기본값 | `1.0` · `cpu` · `1920x1080` |
 
 ## 구성
 
-[다른 피스](https://github.com/s12171934/Piece-html-comment-viewer)와 같은 모듈 계약 구조를 쓴다.
-
-| 크레이트 | 역할 | AppKit |
-| --- | --- | --- |
-| `crates/module-api` | 보드 [모듈 계약](https://github.com/s12171934/Peace-Piece-board/blob/main/docs/module-contract.md)의 Rust 코드 블록 사본 | 없음 |
-| `crates/module-host` | 셸 코어 대역: 선언 검증, `modules/<id>/` 설정 범위, 활성화에 고정한 결과 통로 | 없음 |
-| `crates/video-player` | 기능 라이브러리: `VideoPlayerFactory`/`VideoPlayerModule`, 폴더 훑기(작업 스레드), 선택·자동 재생 상태 | 없음 |
-| `crates/video-player-appkit` | 화면 어댑터: 상단 막대와 `AVPlayerView`, 사용자 입력을 `Command` 로 보낸다 | macOS |
-| `crates/peace-piece-runtime` | 실행 인터페이스 버전 1(`version`·`id`·`start`·`view`·`stop`) `cdylib` | macOS |
-
-보드가 준 데이터 폴더 아래 `settings/modules/video-player/autoplayNext` 에 설정을, `data/folder` 에 고른 폴더 경로를 둔다.
+| 경로 | 역할 |
+| --- | --- |
+| `crates/module-api` · `crates/module-host` | 보드 모듈 계약 사본과 셸 코어 대역 |
+| `crates/video-player` | 기능 라이브러리: 서버 API 약속(`protocol`), 설정(`config`), 폴더 작업(`library`), 내장 도구(`tools`), 모듈 상태·명령 |
+| `crates/video-player-server` | 공유 서버(HTTP API, Range 스트리밍, `tailscale serve` 연결, 상태 파일 `data/server.json`)와 호스트 플랫폼 기능 |
+| `crates/video-player-appkit` | macOS 메인·설정 화면 |
+| `crates/peace-piece-runtime` | 실행 인터페이스 버전 1 `cdylib`(`start`·`view`·`settings_view`·`stop`·`background_start`·`background_stop` 등) |
+| `skills/video-player-generate` | 영상 생성 스킬: `setup-env.sh`(환경 세팅), `make_video.py`(장면 JSON → 내레이션 영상 + 슬라이드 목차 타임라인), `link-skill.sh`(`~/.claude/skills`·`~/.agents/skills` 링크). 런타임에 내장되어 `<데이터 폴더>/skills/` 에 풀린다 |
+| `web/` | iPhone 웹 피스 |
 
 ## 배포
 
-`piece.json`의 `version`은 두 플랫폼이 공유한다. 배포할 변경이 있으면 값을 올리고, 그 커밋을 main에 push한 뒤 같은 값의 태그(`v0.0.2`)를 push한다. `.github/workflows/piece-release.yml`(보드 `templates/piece-release.yml` 복사본)이 Apple Silicon용 `piece-runtime.dylib`를 빌드해 릴리스에 올린다. 릴리스를 받지 못하면 보드가 `runtimeBuild.manifestPath`와 `Cargo.lock`으로 소스 빌드한다.
+`piece.json`의 `version`은 두 플랫폼이 공유한다. 배포할 변경이 있으면 값을 올리고, 그 커밋을 main에 push한 뒤 같은 값의 태그(`v0.0.3`)를 push한다. `.github/workflows/piece-release.yml`(보드 `templates/piece-release.yml` 복사본)이 Apple Silicon용 `piece-runtime.dylib`를 빌드해 릴리스에 올린다. 릴리스를 받지 못하면 보드가 `runtimeBuild.manifestPath`와 `Cargo.lock`으로 소스 빌드한다.
 
 ```sh
 cargo test --workspace
