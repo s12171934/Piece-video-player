@@ -1,1 +1,24 @@
-TODO: 영상 생성 스킬 워커가 작성
+{
+  "title": "Video Player 소개",
+  "output": "Video Player 소개.mp4",
+  "scenes": [
+    {
+      "heading": "Video Player 란",
+      "narration": "Video Player 는 Peace Piece 보드에서 영상 목록을 보고 재생하는 피스입니다. 이 Mac 의 영상 폴더를 그대로 라이브러리로 씁니다."
+    },
+    {
+      "section": "쓰는 법",
+      "heading": "영상 폴더 고르기",
+      "narration": "먼저 피스 설정에서 영상 폴더를 고릅니다. 폴더 안의 하위 폴더와 영상이 목록에 바로 나타납니다."
+    },
+    {
+      "section": "쓰는 법",
+      "heading": "다른 기기에서 보기",
+      "narration": "테일넷 공유를 켜면 다른 Mac 과 아이폰에서도 같은 목록을 보고 재생할 수 있습니다. 이름 변경과 폴더 이동도 그대로 됩니다."
+    },
+    {
+      "heading": "정리",
+      "narration": "영상 생성 스킬로 만든 영상에는 목차가 함께 들어갑니다. 재생 화면의 타임라인에서 원하는 부분으로 바로 넘어가 보세요."
+    }
+  ]
+}

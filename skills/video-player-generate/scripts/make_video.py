@@ -1,1 +1,483 @@
-TODO: 영상 생성 스킬 워커가 작성
+#!/usr/bin/env python3
+"""장면 JSON(대본)으로 한국어 내레이션 설명 영상(mp4)과 타임라인을 만들어 Video Player 영상 폴더에 넣는다.
+
+  make_video.py scenes.json                  설정의 영상 폴더에 만든다
+  make_video.py scenes.json --force          같은 이름이 있으면 덮어쓴다
+  make_video.py scenes.json --folder DIR --output 이름.mp4 --size 1280x720 --speed 1.1 --device mps
+
+기본값은 보드 피스 설정($VIDEO_PLAYER_DATA/settings/modules/video-player/<key>)에서 읽는다.
+진행 상황은 stderr, 끝나면 결과 JSON 을 stdout 에 출력한다. 시스템 python3(3.9) 표준 라이브러리만 쓴다.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SKILL_NAME = "video-player-generate"
+MODULE_ID = "video-player"
+DEFAULT_DATA = Path.home() / "Library/Application Support/peace piece/Piece Data" / MODULE_ID
+FONT = "/System/Library/Fonts/AppleSDGothicNeo.ttc"
+SUBTITLE_FONT = "Apple SD Gothic Neo"
+KEG_DIRS = ["/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin"]
+FPS = 30
+LEAD = 0.4  # 장면 시작 뒤 내레이션까지의 여유(초)
+TAIL = 0.8  # 내레이션 뒤 다음 장면까지의 여유(초)
+DEFAULT_BACKGROUND = "#1E2A44"
+COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+class Failure(Exception):
+    """사용자에게 그대로 보일 오류."""
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+# ---------- 데이터 폴더와 설정 ----------
+
+
+def data_dir():
+    """VIDEO_PLAYER_DATA → <root>/skills/video-player-generate/scripts/ 의 <root> → 보드 기본 피스 데이터 폴더."""
+    env = os.environ.get("VIDEO_PLAYER_DATA", "").strip()
+    if env:
+        return Path(env).expanduser()
+    scripts = Path(__file__).resolve().parent
+    if scripts.name == "scripts" and scripts.parent.name == SKILL_NAME and scripts.parent.parent.name == "skills":
+        return scripts.parent.parent.parent
+    return DEFAULT_DATA
+
+
+def read_setting(data, key):
+    try:
+        value = (data / "settings/modules" / MODULE_ID / key).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
+def parse_speed(value):
+    try:
+        speed = float(value)
+    except (TypeError, ValueError):
+        raise Failure("TTS 속도는 0.5~2.0 사이 숫자여야 합니다: {}".format(value))
+    if not 0.5 <= speed <= 2.0:
+        raise Failure("TTS 속도는 0.5~2.0 사이 숫자여야 합니다: {}".format(value))
+    return speed
+
+
+def parse_size(value):
+    match = re.fullmatch(r"(\d+)x(\d+)", value or "")
+    sizes = [int(n) for n in match.groups()] if match else []
+    if len(sizes) != 2 or any(n < 160 or n > 4096 or n % 2 for n in sizes):
+        raise Failure("해상도는 1920x1080 형식(짝수, 160~4096)이어야 합니다: {}".format(value))
+    return sizes[0], sizes[1]
+
+
+def parse_device(value):
+    if value not in ("cpu", "mps"):
+        raise Failure("TTS 장치는 cpu 또는 mps 여야 합니다: {}".format(value))
+    return value
+
+
+def setting_or_default(data, key, default, parser):
+    """설정 파일 값이 형식에 맞지 않으면 피스처럼 기본값을 쓴다."""
+    value = read_setting(data, key)
+    if value is not None:
+        try:
+            return parser(value)
+        except Failure:
+            log("[설정] {} 값이 올바르지 않아 기본값을 씁니다: {}".format(key, value))
+    return parser(default)
+
+
+# ---------- ffmpeg ----------
+
+
+def has_filters(ffmpeg, names):
+    try:
+        output = subprocess.run([ffmpeg, "-hide_banner", "-filters"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    found = {line.split()[1] for line in output.splitlines() if len(line.split()) > 2}
+    return all(name in found for name in names)
+
+
+def find_tools():
+    """FFMPEG/FFPROBE → ffmpeg-full keg → PATH 중 subtitles·drawtext 필터가 있는 ffmpeg."""
+    candidates = []
+    if os.environ.get("FFMPEG"):
+        candidates.append(os.environ["FFMPEG"])
+    candidates += [os.path.join(d, "ffmpeg") for d in KEG_DIRS]
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if directory:
+            candidates.append(os.path.join(directory, "ffmpeg"))
+    ffmpeg = next(
+        (c for c in candidates if os.access(c, os.X_OK) and has_filters(c, ["subtitles", "drawtext"])),
+        None,
+    )
+    if not ffmpeg:
+        raise Failure(
+            "자막(subtitles)·글자(drawtext) 필터가 있는 ffmpeg 가 없습니다. "
+            "설정 화면의 '환경 세팅'을 누르거나 `brew install ffmpeg-full` 을 실행하세요."
+        )
+    probes = [os.environ.get("FFPROBE", ""), os.path.join(os.path.dirname(ffmpeg), "ffprobe")]
+    probes += [os.path.join(d, "ffprobe") for d in KEG_DIRS]
+    probes.append(shutil.which("ffprobe") or "")
+    ffprobe = next((p for p in probes if p and os.access(p, os.X_OK)), None)
+    if not ffprobe:
+        raise Failure("ffprobe 를 찾을 수 없습니다.")
+    return ffmpeg, ffprobe
+
+
+def run(command, what):
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        tail = "\n".join(result.stderr.strip().splitlines()[-15:])
+        raise Failure("{} 실패(종료 코드 {}):\n{}".format(what, result.returncode, tail))
+    return result.stdout
+
+
+def duration_of(ffprobe, path):
+    output = run(
+        [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+        "길이 확인({})".format(Path(path).name),
+    )
+    try:
+        return float(output.strip())
+    except ValueError:
+        raise Failure("길이를 읽을 수 없습니다: {}".format(path))
+
+
+def filter_value(value):
+    """필터 옵션 값 이스케이프(옵션 단계 → 필터그래프 단계)."""
+    value = str(value).replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:")
+    return re.sub(r"([\\'\[\],;])", r"\\\1", value)
+
+
+# ---------- 장면 JSON ----------
+
+
+def load_scenes(path):
+    try:
+        spec = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as error:
+        raise Failure("장면 파일을 읽을 수 없습니다: {}".format(error))
+    except ValueError as error:
+        raise Failure("장면 파일이 올바른 JSON 이 아닙니다: {}".format(error))
+    if not isinstance(spec, dict) or not isinstance(spec.get("scenes"), list) or not spec["scenes"]:
+        raise Failure("장면 파일에 비어 있지 않은 scenes 배열이 필요합니다.")
+    background = spec.get("background", DEFAULT_BACKGROUND)
+    scenes = []
+    for index, raw in enumerate(spec["scenes"], 1):
+        where = "scenes[{}]".format(index - 1)
+        if not isinstance(raw, dict):
+            raise Failure("{} 는 객체여야 합니다.".format(where))
+        heading = str(raw.get("heading") or "").strip()
+        narration = " ".join(str(raw.get("narration") or "").split())
+        if not heading or "\n" in heading:
+            raise Failure("{}.heading(슬라이드 제목, 한 줄)이 필요합니다.".format(where))
+        if not narration:
+            raise Failure("{}.narration(내레이션)이 필요합니다.".format(where))
+        image = None
+        if raw.get("image"):
+            image = (path.parent / str(raw["image"])).resolve()
+            if not image.is_file():
+                raise Failure("{}.image 파일이 없습니다: {}".format(where, image))
+        color = raw.get("background", background)
+        if not isinstance(color, str) or not COLOR.match(color):
+            raise Failure("{}.background 는 #RRGGBB 형식이어야 합니다: {}".format(where, color))
+        section = str(raw.get("section") or "").strip() or None
+        scenes.append({"index": index, "heading": heading, "narration": narration,
+                       "image": image, "section": section, "background": color})
+    return spec, scenes
+
+
+def output_name(value):
+    """영상 폴더 기준 상대 경로. 숨김·상위 경로는 거절하고 확장자가 없으면 .mp4 를 붙인다."""
+    name = str(value or "").strip()
+    parts = name.split("/")
+    if not name or name.startswith("/") or any(not p or p.startswith(".") for p in parts):
+        raise Failure("출력 이름이 올바르지 않습니다(점으로 시작하거나 빈 경로는 안 됨): {}".format(value))
+    if not parts[-1].lower().endswith(".mp4"):
+        if re.search(r"\.[A-Za-z0-9]{2,4}$", parts[-1]):
+            raise Failure("출력 파일은 .mp4 여야 합니다: {}".format(value))
+        name += ".mp4"
+    return name
+
+
+# ---------- 자막·목차 ----------
+
+
+def split_sentences(text):
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?。…])\s+", text) if s.strip()]
+    pieces = []
+    for sentence in sentences:
+        # 긴 문장은 쉼표나 공백에서 나눠 자막 두 줄을 넘지 않게 한다.
+        while len(sentence) > 42:
+            cut = max(sentence.rfind(", ", 0, 36), sentence.rfind(" ", 0, 32))
+            if cut < 12:
+                break
+            pieces.append(sentence[: cut + 1].strip())
+            sentence = sentence[cut + 1 :].strip()
+        pieces.append(sentence)
+    return pieces
+
+
+def srt_time(seconds):
+    millis = int(round(seconds * 1000))
+    hours, millis = divmod(millis, 3600000)
+    minutes, millis = divmod(millis, 60000)
+    secs, millis = divmod(millis, 1000)
+    return "{:02d}:{:02d}:{:02d},{:03d}".format(hours, minutes, secs, millis)
+
+
+def subtitle_cues(narration, start, length):
+    """내레이션 문장을 글자 수에 비례한 시간으로 나눈다(공백 제외)."""
+    sentences = split_sentences(narration)
+    weights = [max(1, len(re.sub(r"\s", "", s))) for s in sentences]
+    total = float(sum(weights))
+    cues, cursor = [], start
+    for sentence, weight in zip(sentences, weights):
+        end = cursor + length * weight / total
+        cues.append((cursor, end, sentence))
+        cursor = end
+    return cues
+
+
+def write_srt(path, cues):
+    blocks = ["{}\n{} --> {}\n{}\n".format(i, srt_time(a), srt_time(b), text) for i, (a, b, text) in enumerate(cues, 1)]
+    path.write_text("\n".join(blocks), encoding="utf-8")
+
+
+def table_of_contents(scenes, durations):
+    """장면 단위 목차. 연속된 장면이 같은 section 이면 section 이름으로 하나로 묶는다."""
+    chapters, cursor, previous = [], 0.0, None
+    for scene, length in zip(scenes, durations):
+        section = scene["section"]
+        if section is None or section != previous:
+            chapters.append({"time": round(cursor, 3), "title": section or scene["heading"], "end": cursor + length})
+        else:
+            chapters[-1]["end"] = cursor + length
+        previous = section
+        cursor += length
+    return chapters
+
+
+def metadata_value(text):
+    return re.sub(r"([=;#\\\n])", r"\\\1", text)
+
+
+def write_ffmetadata(path, title, chapters):
+    lines = [";FFMETADATA1", "title=" + metadata_value(title)]
+    for chapter in chapters:
+        lines += ["[CHAPTER]", "TIMEBASE=1/1000", "START={}".format(int(round(chapter["time"] * 1000))),
+                  "END={}".format(int(round(chapter["end"] * 1000))), "title=" + metadata_value(chapter["title"])]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ---------- 렌더링 ----------
+
+
+def text_width(text):
+    """글꼴 크기 1 기준 대략 폭(한글·전각 1, 나머지 0.55)."""
+    return sum(1.0 if ord(ch) > 0x2E80 else 0.55 for ch in text)
+
+
+def title_size(text, width, base):
+    return int(max(24, min(base, width * 0.88 / max(1.0, text_width(text)))))
+
+
+def synthesize(scenes, work, data, speed, device, ffmpeg):
+    tts = Path(__file__).resolve().parent / "tts.py"
+    python = data / "video-env/venv/bin/python"
+    stub = os.environ.get("VIDEO_PLAYER_TTS_STUB") == "1"
+    if not os.access(str(python), os.X_OK):
+        if not stub:
+            raise Failure(
+                "MeloTTS 가상환경이 없습니다({}). 설정 화면의 '환경 세팅'을 누르거나 "
+                "`setup-env.sh` 를 실행한 뒤 다시 시도하세요.".format(python)
+            )
+        python = Path(sys.executable)
+    jobs = [{"text": s["narration"], "out": str(work / "voice_{:02d}.wav".format(s["index"]))} for s in scenes]
+    jobs_file = work / "tts-jobs.json"
+    jobs_file.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
+    log("[1/4] 내레이션 합성: {}개 장면({}, 속도 {}, 장치 {})".format(
+        len(jobs), "테스트용 대체 음성" if stub else "MeloTTS KR", speed, device))
+    env = dict(os.environ, FFMPEG=ffmpeg)
+    result = subprocess.run(
+        [str(python), str(tts), "--jobs", str(jobs_file), "--speed", str(speed), "--device", device],
+        stdout=sys.stderr, env=env,
+    )
+    if result.returncode != 0:
+        raise Failure("내레이션 합성 실패(종료 코드 {}). 위 출력을 확인하세요.".format(result.returncode))
+    return [Path(job["out"]) for job in jobs]
+
+
+def render_scene(ffmpeg, scene, voice, voice_length, work, size, total):
+    width, height = size
+    length = LEAD + voice_length + TAIL
+    index = scene["index"]
+    title_file = work / "title_{:02d}.txt".format(index)
+    title_file.write_text(scene["heading"], encoding="utf-8")
+    srt = work / "scene_{:02d}.srt".format(index)
+    write_srt(srt, subtitle_cues(scene["narration"], LEAD, voice_length))
+    clip = work / "clip_{:02d}.mp4".format(index)
+
+    short = min(width, height)
+    inputs = ["-f", "lavfi", "-i", "color=c={}:s={}x{}:r={}:d={:.3f}".format(
+        scene["background"].replace("#", "0x"), width, height, FPS, length)]
+    graph = []
+    base = "[0:v]"
+    if scene["image"]:
+        # 제목 띠 아래, 자막 위 영역에 비율을 지켜 맞추고 남는 곳은 배경색 여백.
+        box_w, box_h = int(width * 0.9) // 2 * 2, int(height * 0.58) // 2 * 2
+        top = int(height * 0.17)
+        inputs += ["-loop", "1", "-framerate", str(FPS), "-i", str(scene["image"])]
+        graph.append("[1:v]scale={}:{}:force_original_aspect_ratio=decrease,format=rgba[img]".format(box_w, box_h))
+        graph.append("{}[img]overlay=x=(W-w)/2:y={}+({}-h)/2:shortest=1[bg]".format(base, top, box_h))
+        base = "[bg]"
+        audio_index = 2
+        font_size = title_size(scene["heading"], width, short * 0.068)
+        title_y = "{}-th/2".format(int(height * 0.09))
+    else:
+        audio_index = 1
+        font_size = title_size(scene["heading"], width, short * 0.095)
+        title_y = "(h-th)/2-{}".format(int(height * 0.08))
+    inputs += ["-i", str(voice)]
+
+    font = filter_value(FONT)
+    drawings = ["drawtext=fontfile={}:textfile={}:expansion=none:fontcolor=white:fontsize={}:x=(w-tw)/2:y={}"
+                ":shadowcolor=black@0.5:shadowx=2:shadowy=2".format(font, filter_value(title_file), font_size, title_y)]
+    if scene["section"]:
+        section_file = work / "section_{:02d}.txt".format(index)
+        section_file.write_text(scene["section"], encoding="utf-8")
+        drawings.append("drawtext=fontfile={}:textfile={}:expansion=none:fontcolor=white@0.7:fontsize={}:x={}:y={}".format(
+            font, filter_value(section_file), int(short * 0.032), int(width * 0.04), int(height * 0.04)))
+    # SRT 는 libass 기본 해상도(높이 288) 기준으로 크기가 정해진다.
+    scale = 288.0 / height
+    style = "FontName={},FontSize={},PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,BorderStyle=1,Outline=2,Shadow=0,MarginV={},MarginL={},MarginR={}".format(
+        SUBTITLE_FONT, round(short * 0.045 * scale, 1), int(height * 0.06 * scale),
+        int(width * 0.06 * 384.0 / width), int(width * 0.06 * 384.0 / width))
+    drawings.append("subtitles=filename={}:charenc=UTF-8:force_style={}".format(filter_value(srt), filter_value(style)))
+    graph.append("{}{},format=yuv420p[v]".format(base, ",".join(drawings)))
+    graph.append("[{}:a]aresample=48000,adelay=delays={}:all=1,apad,atrim=0:{:.3f},asetpts=N/SR/TB[a]".format(
+        audio_index, int(LEAD * 1000), length))
+
+    command = [ffmpeg, "-hide_banner", "-y", "-nostdin"] + inputs + [
+        "-filter_complex", ";".join(graph), "-map", "[v]", "-map", "[a]", "-t", "{:.3f}".format(length),
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", "-r", str(FPS),
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", str(clip)]
+    log("[2/4] 장면 {}/{} 렌더링: {} ({:.1f}초)".format(index, total, scene["heading"], length))
+    run(command, "장면 {} 렌더링".format(index))
+    return clip
+
+
+def concat_list_entry(path):
+    return "file '{}'".format(str(path).replace("'", "'\\''"))
+
+
+def make_video(args):
+    data = data_dir()
+    scenes_path = Path(args.scenes).expanduser().resolve()
+    spec, scenes = load_scenes(scenes_path)
+
+    folder_value = args.folder or read_setting(data, "folder")
+    if not folder_value:
+        raise Failure("영상 폴더가 정해지지 않았습니다. 피스 설정에서 영상 폴더를 고르거나 --folder 를 주세요.")
+    folder = Path(folder_value).expanduser()
+    if not folder.is_absolute() or not folder.is_dir():
+        raise Failure("영상 폴더를 찾을 수 없습니다: {}".format(folder))
+    size = parse_size(args.size) if args.size else setting_or_default(data, "videoSize", "1920x1080", parse_size)
+    speed = parse_speed(args.speed) if args.speed else setting_or_default(data, "ttsSpeed", "1.0", parse_speed)
+    device = parse_device(args.device) if args.device else setting_or_default(data, "ttsDevice", "cpu", parse_device)
+    name = output_name(args.output or spec.get("output") or scenes_path.stem)
+    title = str(spec.get("title") or Path(name).stem)
+
+    target = folder / name
+    timeline = target.with_name(target.name + ".timeline.json")
+    existing = [p for p in (target, timeline) if os.path.lexists(str(p))]
+    if existing and not args.force:
+        raise Failure("같은 이름이 이미 있습니다: {}. 덮어쓰려면 --force 를 주세요.".format(
+            ", ".join(str(p) for p in existing)))
+    if target.is_dir():
+        raise Failure("같은 이름의 폴더가 있습니다: {}".format(target))
+    ffmpeg, ffprobe = find_tools()
+    log("데이터 폴더: {}\nffmpeg: {}\n출력: {} ({}x{})".format(data, ffmpeg, target, size[0], size[1]))
+
+    work = Path(tempfile.mkdtemp(prefix="video-player-generate-"))
+    part = target.with_name(".{}.part.mp4".format(target.name))
+    timeline_part = target.with_name(".{}.timeline.json.part".format(target.name))
+    try:
+        voices = synthesize(scenes, work, data, speed, device, ffmpeg)
+        voice_lengths = [duration_of(ffprobe, v) for v in voices]
+        clips = [render_scene(ffmpeg, s, v, l, work, size, len(scenes)) for s, v, l in zip(scenes, voices, voice_lengths)]
+        durations = [duration_of(ffprobe, c) for c in clips]
+        chapters = table_of_contents(scenes, durations)
+
+        log("[3/4] 장면 잇기와 목차(챕터) 넣기")
+        concat = work / "concat.txt"
+        concat.write_text("\n".join(concat_list_entry(c) for c in clips) + "\n", encoding="utf-8")
+        metadata = work / "chapters.txt"
+        write_ffmetadata(metadata, title, chapters)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        run([ffmpeg, "-hide_banner", "-y", "-nostdin", "-f", "concat", "-safe", "0", "-i", str(concat),
+             "-i", str(metadata), "-map", "0", "-map_metadata", "1", "-map_chapters", "1",
+             "-c", "copy", "-movflags", "+faststart", "-f", "mp4", str(part)], "영상 합치기")
+
+        log("[4/4] 타임라인 쓰기와 영상 옮기기")
+        timeline_doc = {"version": 1, "chapters": [{"time": c["time"], "title": c["title"]} for c in chapters]}
+        timeline_part.write_text(json.dumps(timeline_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(str(timeline_part), str(timeline))
+        os.replace(str(part), str(target))
+        total = duration_of(ffprobe, target)
+    finally:
+        for leftover in (part, timeline_part):
+            if os.path.lexists(str(leftover)):
+                os.unlink(str(leftover))
+        if args.keep_work:
+            log("작업 폴더(남겨 둠): {}".format(work))
+        else:
+            shutil.rmtree(str(work), ignore_errors=True)
+
+    return {
+        "output": str(target),
+        "name": name,
+        "timeline": str(timeline),
+        "duration": round(total, 3),
+        "size": "{}x{}".format(*size),
+        "chapters": timeline_doc["chapters"],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("scenes", help="장면 JSON 파일")
+    parser.add_argument("--folder", help="출력 폴더(기본: 피스 설정의 영상 폴더)")
+    parser.add_argument("--output", help="출력 파일 이름(기본: 장면 JSON 의 output, 없으면 JSON 파일 이름)")
+    parser.add_argument("--size", help="가로x세로(기본: 설정 videoSize, 없으면 1920x1080)")
+    parser.add_argument("--speed", help="TTS 속도 0.5~2.0(기본: 설정 ttsSpeed, 없으면 1.0)")
+    parser.add_argument("--device", help="TTS 장치 cpu|mps(기본: 설정 ttsDevice, 없으면 cpu)")
+    parser.add_argument("--force", action="store_true", help="같은 이름의 영상·타임라인을 덮어쓴다")
+    parser.add_argument("--keep-work", action="store_true", help="중간 파일(음성·장면 클립·자막)을 남긴다")
+    args = parser.parse_args()
+    try:
+        result = make_video(args)
+    except Failure as error:
+        log("오류: {}".format(error))
+        return 1
+    except KeyboardInterrupt:
+        log("중단했습니다.")
+        return 130
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
