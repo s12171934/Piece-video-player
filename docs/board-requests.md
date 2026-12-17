@@ -12,6 +12,7 @@
 | B | iOS | `allowsInlineMediaPlayback`, `allowsPictureInPictureMediaPlayback`, 자동 재생 정책, 오디오 세션·백그라운드 오디오 모드 | 재생이 전체 화면으로만 열림, 앱을 벗어나면 PiP·소리가 끊김 |
 | C | iOS | 원격 출처가 `*.ts.net` 인 피스에 Tailscale 앱 연결 안내 | 피스의 연결 오류 문구로만 안내됨 |
 | D | macOS | `runtimeBackground`(작업 중인 계약) 지원 보드 배포 | Mac 에서 피스 화면이 열려 있을 때만 공유 서버에 접속할 수 있을 수 있음 |
+| E | iOS | 웹 피스 설정의 글자 항목(`"type": "text"`) | 원격 서버 주소를 피스 화면 안에서 입력해야 함 |
 
 ---
 
@@ -134,7 +135,33 @@ configuration.mediaTypesRequiringUserActionForPlayback = []   // 또는 웹 피�
 
 ---
 
+## E. 웹 피스 설정의 글자 항목 (iOS)
+
+### 근거
+
+- 원격 서버 주소(여러 개)는 기기마다 정하는 설정값이다. 지금 보드 설정(`ios.web.settings`)은 불리언 스위치만 받으므로 피스가 화면 안 입력칸과 `localStorage` 로 대신하고 있다.
+
+### 제안(보드 쪽 작업에서 받아들인 계약)
+
+```json
+{"key": "remoteServers", "title": "원격 서버 주소", "type": "text", "multiline": true,
+ "placeholder": "https://<mac>.<tailnet>.ts.net:8443", "defaultValue": ""}
+```
+
+- `type` 이 없으면 지금처럼 토글이다. `"text"` 면 문자열 값을 `window.pieceSettings[key]` 에 넣고, 바뀌면 토글과 같은 경로(`window.pieceSettings` 갱신 + `piece-settings-change` 이벤트)로 알린다.
+- 피스는 값을 줄바꿈·쉼표·공백으로 나눠 주소마다 검사하고(https 만, 최대 8개, 중복 제거) 잘못된 주소는 상태 줄에 알린다.
+
+### 배포 순서
+
+- 이전 보드 앱은 `ios.web.settings` 에 `type: "text"` 항목이 하나라도 있으면 피스 선언 전체를 거부한다. 따라서 `piece.json` 에 이 항목을 넣는 변경은 **글자 설정을 지원하는 보드 앱을 iPhone 에 다시 설치한 뒤** 배포한다.
+
+### 변경 전 이 피스의 동작
+
+- `window.pieceSettings.remoteServers` 가 문자열이 아니면(옛 보드) 화면 안 입력칸을 보이고 여러 주소를 받아 `localStorage` 에 저장한다. 문자열이면 입력칸을 숨기고 "보드의 피스 설정에서 바꿉니다" 안내를 보인다.
+
+---
+
 ## 그 밖의 참고(요청 아님)
 
-- **서버 주소 저장**: 보드 설정(`ios.web.settings`)은 불리언 스위치만 받으므로 서버 주소는 피스 화면에서 입력받아 `localStorage` 에 저장한다. 보드가 피스 ID 마다 고정 `WKWebsiteDataStore(forIdentifier:)` 를 쓰므로 앱을 다시 열어도 유지된다. 나중에 문자열 설정이 생기면 옮길 수 있다.
+- **서버 주소 저장**: 글자 설정이 없는 보드에서는 서버 주소를 피스 화면에서 입력받아 `localStorage` 에 저장한다. 보드가 피스 ID 마다 고정 `WKWebsiteDataStore(forIdentifier:)` 를 쓰므로 앱을 다시 열어도 유지된다. 글자 설정(E)이 있으면 그 값을 쓴다.
 - **CSP**: 피스의 `index.html` CSP 는 `connect-src https:`, `media-src blob: https:` 로 넓게 열어 두었다. 실제 접속 범위는 보드의 콘텐츠 규칙(A)이 정한다.
