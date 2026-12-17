@@ -12,7 +12,7 @@ use std::{
 pub const SKILL_NAME: &str = "video-player-generate";
 
 /// (상대 경로, 내용, 실행 권한). 파일을 더하거나 빼면 이 목록과 저장소의 스킬 폴더를 함께 바꾼다.
-pub const SKILL_FILES: [(&str, &str, bool); 6] = [
+pub const SKILL_FILES: [(&str, &str, bool); 7] = [
     (
         "SKILL.md",
         include_str!("../../../skills/video-player-generate/SKILL.md"),
@@ -32,6 +32,11 @@ pub const SKILL_FILES: [(&str, &str, bool); 6] = [
         "scripts/make_video.py",
         include_str!("../../../skills/video-player-generate/scripts/make_video.py"),
         true,
+    ),
+    (
+        "scripts/slides.py",
+        include_str!("../../../skills/video-player-generate/scripts/slides.py"),
+        false,
     ),
     (
         "scripts/link-skill.sh",

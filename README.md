@@ -35,7 +35,7 @@ Peace Piece 보드용 **Video Player** 피스다. 설정한 영상 폴더(하위
 | `crates/video-player-server` | 공유 서버(HTTP API, Range 스트리밍, `tailscale serve` 연결, 상태 파일 `data/server.json`)와 호스트 플랫폼 기능 |
 | `crates/video-player-appkit` | macOS 메인·설정 화면 |
 | `crates/peace-piece-runtime` | 실행 인터페이스 버전 1 `cdylib`(`start`·`view`·`settings_view`·`stop`·`background_start`·`background_stop` 등) |
-| `skills/video-player-generate` | 영상 생성 스킬: `setup-env.sh`(엔진별 가상환경 세팅), `tts.py`(엔진 공통 합성), `make_video.py`(장면 JSON → 내레이션 영상 + 목차·스크립트 타임라인), `link-skill.sh`(`~/.claude/skills`·`~/.agents/skills` 링크). 런타임에 내장되어 `<데이터 폴더>/skills/` 에 풀린다 |
+| `skills/video-player-generate` | 영상 생성 스킬: `setup-env.sh`(엔진별 가상환경 세팅), `tts.py`(엔진 공통 합성), `make_video.py`(장면 JSON → 내레이션 영상 + 목차·스크립트 타임라인), `slides.py`(요점·코드·인용·표·HTML 본문 슬라이드를 헤드리스 Chrome 으로 찍고 말에 맞춰 단계 표시), `link-skill.sh`(`~/.claude/skills`·`~/.agents/skills` 링크). 런타임에 내장되어 `<데이터 폴더>/skills/` 에 풀린다 |
 | `crates/video-player-harness` | 보드 없이 런타임을 같은 프로세스에서 불러 메인·설정 창과 백그라운드 서버를 띄우는 테스트 호스트(macOS) |
 | `web/` | iPhone 웹 피스 |
 

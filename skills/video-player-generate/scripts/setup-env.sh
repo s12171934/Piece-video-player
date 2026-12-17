@@ -136,6 +136,10 @@ check() {
   echo "데이터 폴더: $DATA"
   ffmpeg="$(ffmpeg_path)"
   if [[ -n "$ffmpeg" ]]; then echo "ffmpeg: $ffmpeg (자막·글자 필터 있음)"; else echo "ffmpeg: 자막(libass)·글자 필터가 있는 ffmpeg 없음"; ok=1; fi
+  # 슬라이드 렌더러(slides.py 와 같은 순서). 없어도 단순 슬라이드(제목·이미지)는 만들 수 있다.
+  local browser
+  browser="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import slides; print(slides.find_browser() or "")' "$SCRIPTS" 2>/dev/null || true)"
+  if [[ -n "$browser" ]]; then echo "슬라이드: $browser (본문·단계 슬라이드)"; else echo "슬라이드: 브라우저 없음 — 제목·이미지 슬라이드만(본문 슬라이드는 Google Chrome 필요)"; fi
   echo "설정된 엔진: $configured"
   for engine in "${ENGINES[@]}"; do
     if engine_status "$engine"; then :; else

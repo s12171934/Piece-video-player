@@ -5,10 +5,13 @@
   make_video.py scenes.json --force          같은 이름이 있으면 덮어쓴다
   make_video.py scenes.json --folder DIR --output 이름.mp4 --size 1280x720 --speed 1.1 --device mps
   make_video.py scenes.json --engine supertonic --voice M1   TTS 엔진·목소리를 고른다
+  make_video.py scenes.json --preview DIR    TTS·영상 없이 슬라이드 PNG 만 만든다(배치 확인용)
 
 기본값은 보드 피스 설정($VIDEO_PLAYER_DATA/settings/modules/video-player/<key>)에서 읽는다.
 진행 상황은 stderr, 끝나면 결과 JSON 을 stdout 에 출력한다. 시스템 python3(3.9) 표준 라이브러리만 쓴다.
 내레이션은 문장마다 따로 합성해 이어 붙이므로 자막과 스크립트 타임라인의 문장 시각이 실제 음성과 맞는다.
+슬라이드는 헤드리스 브라우저로 HTML 을 찍어 만든다(slides.py). 브라우저가 없으면 제목·이미지만 있는
+장면 JSON 에 한해 ffmpeg 로 단순 슬라이드를 그린다.
 """
 
 import argparse
@@ -21,6 +24,9 @@ import sys
 import tempfile
 import wave
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import slides  # noqa: E402  (같은 폴더의 슬라이드 모듈)
 
 SKILL_NAME = "video-player-generate"
 MODULE_ID = "video-player"
@@ -48,6 +54,13 @@ COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 class Failure(Exception):
     """사용자에게 그대로 보일 오류."""
+
+
+def slide_check(call, *args):
+    try:
+        return call(*args)
+    except slides.SlideError as error:
+        raise Failure(str(error))
 
 
 def log(message):
@@ -215,6 +228,7 @@ def load_scenes(path):
     if not isinstance(spec, dict) or not isinstance(spec.get("scenes"), list) or not spec["scenes"]:
         raise Failure("장면 파일에 비어 있지 않은 scenes 배열이 필요합니다.")
     background = spec.get("background", DEFAULT_BACKGROUND)
+    deck = slide_check(slides.parse_deck, spec)
     scenes = []
     for index, raw in enumerate(spec["scenes"], 1):
         where = "scenes[{}]".format(index - 1)
@@ -235,9 +249,10 @@ def load_scenes(path):
         if not isinstance(color, str) or not COLOR.match(color):
             raise Failure("{}.background 는 #RRGGBB 형식이어야 합니다: {}".format(where, color))
         section = str(raw.get("section") or "").strip() or None
+        layout = slide_check(slides.parse_layout, raw, where, len(narration_sentences(narration)))
         scenes.append({"index": index, "heading": heading, "narration": narration,
-                       "image": image, "section": section, "background": color})
-    return spec, scenes
+                       "image": image, "section": section, "background": color, "layout": layout})
+    return spec, deck, scenes
 
 
 def output_name(value):
@@ -434,6 +449,7 @@ def synthesize(scenes, work, data, tts_options, ffmpeg, ffprobe):
 
 
 def render_scene(ffmpeg, scene, voice, voice_length, cues, work, size, total):
+    """브라우저가 없을 때의 단순 슬라이드(단색 배경 + 제목 + 이미지)."""
     width, height = size
     length = LEAD + voice_length + TAIL
     index = scene["index"]
@@ -473,23 +489,72 @@ def render_scene(ffmpeg, scene, voice, voice_length, cues, work, size, total):
         section_file.write_text(scene["section"], encoding="utf-8")
         drawings.append("drawtext=fontfile={}:textfile={}:expansion=none:fontcolor=white@0.7:fontsize={}:x={}:y={}".format(
             font, filter_value(section_file), int(short * 0.032), int(width * 0.04), int(height * 0.04)))
-    # SRT 는 libass 기본 해상도(높이 288) 기준으로 크기가 정해진다.
-    scale = 288.0 / height
-    style = "FontName={},FontSize={},PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,BorderStyle=1,Outline=2,Shadow=0,MarginV={},MarginL={},MarginR={}".format(
-        SUBTITLE_FONT, round(short * 0.045 * scale, 1), int(height * 0.06 * scale),
-        int(width * 0.06 * 384.0 / width), int(width * 0.06 * 384.0 / width))
-    drawings.append("subtitles=filename={}:charenc=UTF-8:force_style={}".format(filter_value(srt), filter_value(style)))
+    drawings.append(subtitle_filter(srt, size))
     graph.append("{}{},format=yuv420p[v]".format(base, ",".join(drawings)))
-    graph.append("[{}:a]aresample=48000,adelay=delays={}:all=1,apad,atrim=0:{:.3f},asetpts=N/SR/TB[a]".format(
-        audio_index, int(LEAD * 1000), length))
+    return encode_scene(ffmpeg, inputs, graph, audio_index, length, clip, scene, total)
 
+
+def subtitle_filter(srt, size):
+    """자막: 반투명 검은 상자 위 흰 글자(밝은·어두운 슬라이드 모두에서 읽힌다)."""
+    width, height = size
+    short = min(width, height)
+    # SRT 는 libass 기본 해상도(384x288) 기준으로 크기·여백이 정해진다.
+    scale = 288.0 / height
+    style = ("FontName={},FontSize={},PrimaryColour=&H00FFFFFF,OutlineColour=&H70000000,BackColour=&H70000000,"
+             "BorderStyle=3,Outline=1.2,Shadow=0,MarginV={},MarginL={},MarginR={}").format(
+        SUBTITLE_FONT, round(short * 0.042 * scale, 1), int(height * 0.055 * scale), int(384 * 0.08), int(384 * 0.08))
+    return "subtitles=filename={}:charenc=UTF-8:force_style={}".format(filter_value(srt), filter_value(style))
+
+
+def encode_scene(ffmpeg, inputs, graph, audio_index, length, clip, scene, total):
+    graph = graph + ["[{}:a]aresample=48000,adelay=delays={}:all=1,apad,atrim=0:{:.3f},asetpts=N/SR/TB[a]".format(
+        audio_index, int(LEAD * 1000), length)]
     command = [ffmpeg, "-hide_banner", "-y", "-nostdin"] + inputs + [
         "-filter_complex", ";".join(graph), "-map", "[v]", "-map", "[a]", "-t", "{:.3f}".format(length),
         "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", "-r", str(FPS),
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", str(clip)]
-    log("[2/4] 장면 {}/{} 렌더링: {} ({:.1f}초)".format(index, total, scene["heading"], length))
-    run(command, "장면 {} 렌더링".format(index))
+    log("[2/4] 장면 {}/{} 렌더링: {} ({:.1f}초)".format(scene["index"], total, scene["heading"], length))
+    run(command, "장면 {} 렌더링".format(scene["index"]))
     return clip
+
+
+def slide_states(scene):
+    return slides.states(scene["layout"], len(narration_sentences(scene["narration"])))
+
+
+def draw_slides(browser, deck, scenes, size, folder, prefix="slide"):
+    """장면마다 단계 상태별 PNG. {장면 번호: [(문장 번호, PNG)]}."""
+    pages, plan = [], {}
+    for scene in scenes:
+        plan[scene["index"]] = []
+        for step, (sentence, state) in enumerate(slide_states(scene), 1):
+            out = folder / "{}_{:02d}_{}.png".format(prefix, scene["index"], step)
+            pages.append((slides.slide_html(deck, scene, scene["layout"], state, len(scenes)), out))
+            plan[scene["index"]].append((sentence, out))
+    log("슬라이드 {}장 찍기({})".format(len(pages), Path(browser).name))
+    slide_check(slides.render_pages, browser, pages, size, folder)
+    return plan
+
+
+def render_scene_slides(ffmpeg, scene, voice, voice_length, cues, starts, pictures, work, size, total):
+    """슬라이드 PNG(단계별)를 문장 시작 시각에 맞춰 바꾸고 자막·음성을 얹는다."""
+    length = LEAD + voice_length + TAIL
+    index = scene["index"]
+    srt = work / "scene_{:02d}.srt".format(index)
+    write_srt(srt, cues)
+    clip = work / "clip_{:02d}.mp4".format(index)
+    times = [0.0] + [starts[sentence - 1] for sentence, _ in pictures[1:]] + [length]
+    inputs, labels = [], []
+    for number, (_, picture) in enumerate(pictures):
+        inputs += ["-loop", "1", "-framerate", str(FPS), "-t", "{:.3f}".format(times[number + 1] - times[number]),
+                   "-i", str(picture)]
+        labels.append("[{}:v]".format(number))
+    width, height = size
+    graph = ["{}concat=n={}:v=1:a=0,scale={}:{},setsar=1,{}[v]".format(
+        "".join(labels), len(labels), width, height, subtitle_filter(srt, size))]
+    inputs += ["-i", str(voice)]
+    graph[0] = graph[0].replace("[v]", ",format=yuv420p[v]")
+    return encode_scene(ffmpeg, inputs, graph, len(pictures), length, clip, scene, total)
 
 
 def concat_list_entry(path):
@@ -499,7 +564,12 @@ def concat_list_entry(path):
 def make_video(args):
     data = data_dir()
     scenes_path = Path(args.scenes).expanduser().resolve()
-    spec, scenes = load_scenes(scenes_path)
+    spec, deck, scenes = load_scenes(scenes_path)
+    browser = slides.find_browser()
+    if args.preview:
+        return preview(args, deck, scenes, browser, data)
+    if browser is None and slides.uses_slides(deck, [s["layout"] for s in scenes]):
+        raise Failure(NO_BROWSER)
 
     folder_value = args.folder or read_setting(data, "folder")
     if not folder_value:
@@ -533,20 +603,26 @@ def make_video(args):
     if target.is_dir():
         raise Failure("같은 이름의 폴더가 있습니다: {}".format(target))
     ffmpeg, ffprobe = find_tools()
-    log("데이터 폴더: {}\nffmpeg: {}\nTTS 엔진: {}{}\n출력: {} ({}x{})".format(
-        data, ffmpeg, engine, " (목소리 {})".format(voice) if voice else "", target, size[0], size[1]))
+    log("데이터 폴더: {}\nffmpeg: {}\nTTS 엔진: {}{}\n슬라이드: {}\n출력: {} ({}x{})".format(
+        data, ffmpeg, engine, " (목소리 {})".format(voice) if voice else "",
+        browser or "브라우저 없음 — 단순 슬라이드(제목·이미지)", target, size[0], size[1]))
 
     work = Path(tempfile.mkdtemp(prefix="video-player-generate-"))
     part = target.with_name(".{}.part.mp4".format(target.name))
     timeline_part = target.with_name(".{}.timeline.json.part".format(target.name))
     try:
+        pictures = draw_slides(browser, deck, scenes, size, work) if browser else None
         voices = synthesize(scenes, work, data, tts_options, ffmpeg, ffprobe)
         clips, scene_script = [], []
         for scene, (voice_file, sentences, lengths) in zip(scenes, voices):
             voice_length = duration_of(ffprobe, voice_file)
             starts = sentence_starts(lengths, LEAD)
             cues = subtitle_cues(sentences, starts, LEAD + voice_length)
-            clips.append(render_scene(ffmpeg, scene, voice_file, voice_length, cues, work, size, len(scenes)))
+            if pictures:
+                clips.append(render_scene_slides(ffmpeg, scene, voice_file, voice_length, cues, starts,
+                                                 pictures[scene["index"]], work, size, len(scenes)))
+            else:
+                clips.append(render_scene(ffmpeg, scene, voice_file, voice_length, cues, work, size, len(scenes)))
             scene_script.append(list(zip(starts, sentences)))
         durations = [duration_of(ffprobe, c) for c in clips]
         chapters = table_of_contents(scenes, durations)
@@ -592,6 +668,31 @@ def make_video(args):
     }
 
 
+NO_BROWSER = ("이 장면 JSON 은 본문 슬라이드(bullets·code·quote·table·html·subtitle·theme 등)를 써서 "
+              "헤드리스 브라우저가 필요합니다. Google Chrome(또는 Chromium·Edge·Brave)을 설치하거나 "
+              "VIDEO_PLAYER_BROWSER 에 실행 파일 경로를 주세요.")
+
+
+def preview(args, deck, scenes, browser, data):
+    """TTS·영상 없이 슬라이드 PNG(단계마다 한 장)만 만든다."""
+    if browser is None:
+        raise Failure(NO_BROWSER)
+    size = parse_size(args.size) if args.size else setting_or_default(data, "videoSize", "1920x1080", parse_size)
+    folder = Path(args.preview).expanduser().resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    stale = sorted(folder.glob("slide_*.png"))
+    if stale and not args.force:
+        raise Failure("미리보기 폴더에 이전 슬라이드가 있습니다: {}. 지우거나 --force 를 주세요.".format(folder))
+    for path in stale:
+        path.unlink()
+    plan = draw_slides(browser, deck, scenes, size, folder)
+    for path in folder.glob("slide_*.html"):
+        path.unlink()
+    return {"preview": str(folder), "size": "{}x{}".format(*size),
+            "slides": [{"scene": index, "sentence": sentence, "png": str(png)}
+                       for index, steps in sorted(plan.items()) for sentence, png in steps]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("scenes", help="장면 JSON 파일")
@@ -605,7 +706,8 @@ def main():
     parser.add_argument("--voice", help="목소리 이름(기본: 설정 ttsVoice, 비우면 엔진 기본 목소리). "
                         "목록: <엔진 python> tts.py --engine <이름> --list-voices")
     parser.add_argument("--force", action="store_true", help="같은 이름의 영상·타임라인을 덮어쓴다")
-    parser.add_argument("--keep-work", action="store_true", help="중간 파일(음성·장면 클립·자막)을 남긴다")
+    parser.add_argument("--keep-work", action="store_true", help="중간 파일(음성·장면 클립·자막·슬라이드)을 남긴다")
+    parser.add_argument("--preview", metavar="DIR", help="TTS·영상 없이 슬라이드 PNG(단계마다 한 장)만 DIR 에 만든다")
     args = parser.parse_args()
     try:
         result = make_video(args)
