@@ -1,7 +1,7 @@
 //! 피스 설정. 값은 보드 계약대로 `settings/modules/video-player/<key>` 파일 하나에 하나씩 저장한다.
 //! 화면 세션(설정 화면)이 쓰고, 백그라운드 서버가 2초마다 다시 읽는다.
 
-use crate::protocol::normalize_server;
+use crate::protocol::parse_servers;
 use module_api::Settings;
 use std::path::PathBuf;
 
@@ -12,7 +12,8 @@ pub mod keys {
     pub const SHARE_TAILSCALE: &str = "shareTailscale";
     /// `tailscale serve --https=<port>` 에 쓸 포트.
     pub const SHARE_PORT: &str = "sharePort";
-    /// 다른 Mac 의 공유 서버 주소(`https://…`). 비우면 원격 소스 없음.
+    /// 다른 Mac 의 공유 서버 주소(`https://…`). 여러 개면 줄바꿈으로 나눠 저장한다(쓸 때는 쉼표·공백도
+    /// 받는다). 비우면 원격 소스 없음. 예전의 주소 하나짜리 값도 그대로 읽는다.
     pub const REMOTE_SERVER: &str = "remoteServer";
     /// 영상이 끝나면 다음 영상을 재생한다. iOS `ios.web.settings` 와 같은 키다.
     pub const AUTOPLAY_NEXT: &str = "autoplayNext";
@@ -62,7 +63,8 @@ pub struct PieceSettings {
     pub folder: Option<PathBuf>,
     pub share_tailscale: bool,
     pub share_port: u16,
-    pub remote_server: Option<String>,
+    /// 원격 서버 주소들(정규화, 중복 없음, 최대 `protocol::MAX_SERVERS`개). 비면 원격 소스 없음.
+    pub remote_servers: Vec<String>,
     pub autoplay_next: bool,
     pub tts_engine: String,
     /// 비어 있으면 엔진 기본 목소리.
@@ -78,7 +80,7 @@ impl Default for PieceSettings {
             folder: None,
             share_tailscale: false,
             share_port: DEFAULT_SHARE_PORT,
-            remote_server: None,
+            remote_servers: Vec::new(),
             autoplay_next: true,
             tts_engine: DEFAULT_TTS_ENGINE.to_string(),
             tts_voice: String::new(),
@@ -109,7 +111,10 @@ impl PieceSettings {
                 .and_then(|value| value.parse().ok())
                 .filter(|port| *port > 0)
                 .unwrap_or(defaults.share_port),
-            remote_server: get(keys::REMOTE_SERVER).and_then(|value| normalize_server(&value).ok()),
+            // 잘못된 주소는 빼고 나머지만 쓴다(설정 화면은 저장할 때 거른다).
+            remote_servers: get(keys::REMOTE_SERVER)
+                .map(|value| parse_servers(&value).0)
+                .unwrap_or_default(),
             autoplay_next: get(keys::AUTOPLAY_NEXT).is_none_or(|value| value != "false"),
             tts_engine: get(keys::TTS_ENGINE)
                 .filter(|value| is_engine(value))
@@ -149,8 +154,13 @@ impl PieceSettings {
                 Ok(port) if port > 0 => port.to_string(),
                 _ => return Err("공유 포트는 1~65535 사이 숫자여야 함".to_string()),
             },
-            keys::REMOTE_SERVER if value.is_empty() => String::new(),
-            keys::REMOTE_SERVER => normalize_server(value)?,
+            keys::REMOTE_SERVER => {
+                let (servers, rejected) = parse_servers(value);
+                if let Some((item, error)) = rejected.first() {
+                    return Err(format!("{error}: {item}"));
+                }
+                servers.join("\n")
+            }
             keys::TTS_ENGINE if is_engine(value) => value.to_string(),
             keys::TTS_ENGINE => {
                 let names: Vec<&str> = TTS_ENGINES.iter().map(|(name, _)| *name).collect();
@@ -246,10 +256,31 @@ mod tests {
         assert_eq!(read.folder.as_deref(), Some(dir.as_path()));
         assert!(read.share_tailscale && !read.autoplay_next);
         assert_eq!(read.share_port, 9443);
+        assert_eq!(read.remote_servers, ["https://m.t.ts.net:8443"]);
+        PieceSettings::write(
+            &memory,
+            keys::REMOTE_SERVER,
+            "https://a.t.ts.net:8443, https://b.t.ts.net:8443\nhttps://a.t.ts.net:8443/",
+        )
+        .unwrap();
         assert_eq!(
-            read.remote_server.as_deref(),
-            Some("https://m.t.ts.net:8443")
+            memory.read(keys::REMOTE_SERVER).unwrap().as_deref(),
+            Some("https://a.t.ts.net:8443\nhttps://b.t.ts.net:8443")
         );
+        assert_eq!(PieceSettings::read(&memory).remote_servers.len(), 2);
+        assert!(
+            PieceSettings::write(&memory, keys::REMOTE_SERVER, "https://a.t.ts.net x").is_err()
+        );
+        // 손으로 고친 파일의 잘못된 줄은 읽을 때 건너뛴다.
+        memory
+            .write(keys::REMOTE_SERVER, "nope\nhttps://c.t.ts.net")
+            .unwrap();
+        assert_eq!(
+            PieceSettings::read(&memory).remote_servers,
+            ["https://c.t.ts.net"]
+        );
+        PieceSettings::write(&memory, keys::REMOTE_SERVER, "").unwrap();
+        assert!(PieceSettings::read(&memory).remote_servers.is_empty());
         assert!(PieceSettings::write(&memory, keys::SHARE_PORT, "0").is_err());
         assert!(PieceSettings::write(&memory, keys::FOLDER, "relative").is_err());
         assert!(PieceSettings::write(&memory, keys::REMOTE_SERVER, "ftp://x").is_err());

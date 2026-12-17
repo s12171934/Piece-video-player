@@ -31,7 +31,8 @@ use std::{
     rc::{Rc, Weak},
 };
 use video_player::{
-    Source, TITLE, VideoLocation, VideoPlayerState, actions,
+    Source, TITLE, VideoEntry, VideoLocation, VideoPlayerState, actions,
+    library::scoped_key,
     protocol::{Chapter, ScriptLine},
 };
 
@@ -41,6 +42,8 @@ const MIN_WIDTH: f64 = 640.0;
 const MIN_HEIGHT: f64 = 440.0;
 const MIN_PLAYER_HEIGHT: f64 = 160.0;
 const TIMELINE_HEIGHT: f64 = 150.0;
+/// 원격 서버 머리글 행 높이.
+const HEADER_HEIGHT: f64 = 26.0;
 const VIDEO_TABLE: NSInteger = 1;
 const CHAPTER_TABLE: NSInteger = 2;
 /// 목차/스크립트 전환 버튼의 칸 이름(순서는 `TimelineMode` 와 같다).
@@ -51,9 +54,44 @@ const TOP_LEVEL: &str = "(최상위)";
 
 #[derive(Clone, Debug, PartialEq)]
 struct VideoRow {
-    name: String,
+    /// 명령에 쓰는 키(`VideoEntry::key`).
+    key: String,
     file_name: String,
     folder: String,
+    server: Option<String>,
+}
+
+impl VideoRow {
+    fn new(video: &VideoEntry) -> Self {
+        Self {
+            key: video.key(),
+            file_name: video.file_name().to_string(),
+            folder: video.folder().to_string(),
+            server: video.server.clone(),
+        }
+    }
+}
+
+/// 사이드바 목록의 한 행: 원격 서버 묶음의 머리글이거나 영상.
+#[derive(Clone, Debug, PartialEq)]
+enum Row {
+    Header {
+        title: String,
+        detail: String,
+        error: bool,
+    },
+    Video(VideoRow),
+}
+
+/// 관리 메뉴가 쓰는 묶음(이 Mac 폴더 또는 원격 서버) 하나.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct GroupInfo {
+    server: Option<String>,
+    label: String,
+    folders: Vec<String>,
+    /// `(키, 이름)`.
+    playlists: Vec<(String, String)>,
+    available: bool,
 }
 
 /// 타임라인 영역이 보여 주는 목록.
@@ -92,8 +130,9 @@ thread_local! {
 #[derive(Default)]
 struct Snapshot {
     sources: Vec<&'static str>,
-    playlists: Vec<String>,
-    folders: Vec<String>,
+    /// 라이브러리 선택지: `(재생목록 키, 표시 이름)`.
+    playlists: Vec<(String, String)>,
+    groups: Vec<GroupInfo>,
     library: Option<String>,
     current: Option<VideoRow>,
     has_source: bool,
@@ -134,7 +173,7 @@ struct Shared {
     timeline: Retained<NSTableView>,
     timeline_height: Retained<NSLayoutConstraint>,
     menu: RefCell<Vec<(Retained<NSMenuItem>, Need)>>,
-    rows: RefCell<Vec<VideoRow>>,
+    rows: RefCell<Vec<Row>>,
     chapters: RefCell<Vec<Chapter>>,
     script: RefCell<Vec<ScriptLine>>,
     /// 지금 표에 보이는 목록. 둘 다 비면 `None`.
@@ -514,20 +553,39 @@ impl VideoPlayerSurface {
             .selectItemAtIndex(selected.map_or(0, |index| index as isize));
         shared.sources.setEnabled(snapshot.sources.len() > 1);
 
-        // 라이브러리: 전체 영상 + 재생목록.
-        let playlists: Vec<String> = state.playlists.iter().map(|p| p.name.clone()).collect();
+        // 라이브러리: 전체 영상 + 재생목록(서버가 여럿이면 "서버 · 재생목록").
+        let several = state.groups.len() > 1;
+        let playlists: Vec<(String, String)> = state
+            .groups
+            .iter()
+            .flat_map(|group| {
+                group.playlists.iter().map(move |p| {
+                    let title = if several {
+                        format!("{} · {}", group.label, p.name)
+                    } else {
+                        p.name.clone()
+                    };
+                    (group.key(&p.name), title)
+                })
+            })
+            .collect();
         if snapshot.playlists != playlists || shared.library.numberOfItems() == 0 {
             shared.library.removeAllItems();
             shared.library.addItemWithTitle(&ns(ALL_VIDEOS));
-            for name in &playlists {
-                shared.library.addItemWithTitle(&ns(name));
+            for (_, title) in &playlists {
+                // 같은 제목이 있으면 NSPopUpButton 이 하나로 합치므로 메뉴 항목으로 넣는다.
+                if let Some(menu) = shared.library.menu() {
+                    unsafe {
+                        menu.addItemWithTitle_action_keyEquivalent(&ns(title), None, &ns(""))
+                    };
+                }
             }
             snapshot.playlists = playlists;
         }
         let selected = state
             .library
             .as_ref()
-            .and_then(|name| snapshot.playlists.iter().position(|p| p == name))
+            .and_then(|key| snapshot.playlists.iter().position(|(k, _)| k == key))
             .map_or(0, |index| index + 1);
         shared.library.selectItemAtIndex(selected as isize);
         let has_source = state.local_available() || state.remote_available();
@@ -535,16 +593,46 @@ impl VideoPlayerSurface {
         shared.search.setEnabled(has_source);
         set_text(&shared.search, &state.search);
 
-        // 영상 목록.
-        let rows: Vec<VideoRow> = state
-            .visible()
-            .into_iter()
-            .map(|video| VideoRow {
-                name: video.name.clone(),
-                file_name: video.file_name().to_string(),
-                folder: video.folder().to_string(),
-            })
-            .collect();
+        // 영상 목록. 원격이면 전체 영상을 서버별로 묶고 묶음마다 연결 상태를 보인다.
+        let visible = state.visible();
+        let grouped = state.source == Source::Remote && state.library.is_none();
+        let rows: Vec<Row> = if grouped {
+            let mut rows = Vec::new();
+            for group in &state.groups {
+                let videos: Vec<&&VideoEntry> = visible
+                    .iter()
+                    .filter(|video| video.server == group.server)
+                    .collect();
+                let (detail, error) = if let Some(error) = &group.error {
+                    (format!("⚠︎ {error}"), true)
+                } else if group.loading {
+                    ("불러오는 중…".to_string(), false)
+                } else if videos.len() == group.videos.len() {
+                    (format!("영상 {}개", group.videos.len()), false)
+                } else {
+                    (
+                        format!("영상 {}/{}개", videos.len(), group.videos.len()),
+                        false,
+                    )
+                };
+                rows.push(Row::Header {
+                    title: group.label.clone(),
+                    detail,
+                    error,
+                });
+                rows.extend(
+                    videos
+                        .into_iter()
+                        .map(|video| Row::Video(VideoRow::new(video))),
+                );
+            }
+            rows
+        } else {
+            visible
+                .into_iter()
+                .map(|video| Row::Video(VideoRow::new(video)))
+                .collect()
+        };
         if *shared.rows.borrow() != rows {
             *shared.rows.borrow_mut() = rows;
             shared.videos.reloadData();
@@ -554,28 +642,42 @@ impl VideoPlayerSurface {
                 .rows
                 .borrow()
                 .iter()
-                .position(|row| &row.name == current)
+                .position(|row| matches!(row, Row::Video(video) if &video.key == current))
         });
         select_row(&shared.videos, current_row);
 
-        snapshot.folders = state.folders.clone();
+        snapshot.groups = state
+            .groups
+            .iter()
+            .map(|group| GroupInfo {
+                server: group.server.clone(),
+                label: group.label.clone(),
+                folders: group.folders.clone(),
+                playlists: group
+                    .playlists
+                    .iter()
+                    .map(|p| (group.key(&p.name), p.name.clone()))
+                    .collect(),
+                available: group.error.is_none(),
+            })
+            .collect();
         snapshot.library = state.library.clone();
-        snapshot.current = state.current_video().map(|video| VideoRow {
-            name: video.name.clone(),
-            file_name: video.file_name().to_string(),
-            folder: video.folder().to_string(),
-        });
+        snapshot.current = state.current_video().map(VideoRow::new);
+        let current_has_playlists = snapshot
+            .current
+            .as_ref()
+            .and_then(|video| snapshot.group(video.server.as_deref()))
+            .is_some_and(|group| !group.playlists.is_empty());
+        let any_group = snapshot.groups.iter().any(|group| group.available);
         snapshot.has_source = has_source;
         let busy = state.loading;
         for (item, need) in shared.menu.borrow().iter() {
             let enabled = !busy
                 && has_source
                 && match need {
-                    Need::Source => true,
+                    Need::Source => any_group,
                     Need::Video => snapshot.current.is_some(),
-                    Need::VideoAndPlaylists => {
-                        snapshot.current.is_some() && !snapshot.playlists.is_empty()
-                    }
+                    Need::VideoAndPlaylists => current_has_playlists,
                     Need::VideoInPlaylist => {
                         snapshot.current.is_some() && snapshot.library.is_some()
                     }
@@ -597,10 +699,17 @@ impl VideoPlayerSurface {
             (NO_FOLDER.to_string(), false)
         } else {
             let place = match state.source {
-                Source::Local => "이 Mac",
-                Source::Remote => "원격 서버",
+                Source::Local => "이 Mac".to_string(),
+                Source::Remote if state.groups.len() > 1 => {
+                    format!("원격 서버 {}개", state.groups.len())
+                }
+                Source::Remote => "원격 서버".to_string(),
             };
             let mut text = format!("{place} · 영상 {}개", state.videos.len());
+            let failed = state.failed_groups();
+            if failed > 0 && state.groups.len() > 1 {
+                text.push_str(&format!(" · 연결 실패 {failed}개"));
+            }
             if let Some(library) = &state.library {
                 text.push_str(&format!(" · 재생목록 {library}"));
             }
@@ -633,9 +742,16 @@ impl VideoPlayerSurface {
             NO_FOLDER
         } else if state.loading && state.videos.is_empty() {
             "불러오는 중…"
+        } else if state.videos.is_empty() && state.failed_groups() > 0 {
+            "서버에 연결하지 못했습니다"
         } else if state.videos.is_empty() {
             "재생할 영상(mp4·m4v·mov)이 없습니다"
-        } else if shared.rows.borrow().is_empty() {
+        } else if !shared
+            .rows
+            .borrow()
+            .iter()
+            .any(|row| matches!(row, Row::Video(_)))
+        {
             "검색 결과가 없습니다"
         } else {
             "목록에서 영상을 선택하세요"
@@ -834,6 +950,43 @@ impl Shared {
     fn current(&self) -> Option<VideoRow> {
         self.snapshot.borrow().current.clone()
     }
+
+    fn is_header(&self, row: NSInteger) -> bool {
+        usize::try_from(row)
+            .ok()
+            .is_some_and(|row| matches!(self.rows.borrow().get(row), Some(Row::Header { .. })))
+    }
+
+    /// 새 폴더·새 재생목록을 만들 묶음을 고른다. 묶음이 하나면 묻지 않는다.
+    /// 여럿이면 지금 영상의 묶음을 먼저 고른 채로 보인다.
+    fn target_groups(&self) -> (Vec<GroupInfo>, usize) {
+        let snapshot = self.snapshot.borrow();
+        let groups: Vec<GroupInfo> = snapshot
+            .groups
+            .iter()
+            .filter(|group| group.available)
+            .cloned()
+            .collect();
+        let selected = snapshot
+            .current
+            .as_ref()
+            .and_then(|video| groups.iter().position(|g| g.server == video.server))
+            .unwrap_or(0);
+        (groups, selected)
+    }
+}
+
+impl Snapshot {
+    fn group(&self, server: Option<&str>) -> Option<&GroupInfo> {
+        self.groups
+            .iter()
+            .find(|group| group.server.as_deref() == server)
+    }
+}
+
+/// 묶음의 항목 이름을 명령에 쓰는 키로 바꾼다(`LibraryGroup::key` 와 같은 규칙).
+fn group_key(group: &GroupInfo, name: &str) -> String {
+    scoped_key(group.server.as_deref(), name)
 }
 
 impl Drop for VideoPlayerSurface {
@@ -875,6 +1028,25 @@ define_class!(
         ) -> Option<Retained<NSView>> {
             self.ivars().row_view(self.mtm(), table, row)
         }
+
+        #[unsafe(method(tableView:heightOfRow:))]
+        fn height_of_row(&self, table: &NSTableView, row: NSInteger) -> f64 {
+            if table.tag() == VIDEO_TABLE && self.ivars().is_header(row) {
+                HEADER_HEIGHT
+            } else {
+                table.rowHeight()
+            }
+        }
+
+        #[unsafe(method(tableView:isGroupRow:))]
+        fn is_group_row(&self, table: &NSTableView, row: NSInteger) -> bool {
+            table.tag() == VIDEO_TABLE && self.ivars().is_header(row)
+        }
+
+        #[unsafe(method(tableView:shouldSelectRow:))]
+        fn should_select_row(&self, table: &NSTableView, row: NSInteger) -> bool {
+            table.tag() != VIDEO_TABLE || !self.ivars().is_header(row)
+        }
     }
 
     impl Controls {
@@ -901,7 +1073,7 @@ define_class!(
                     .borrow()
                     .playlists
                     .get(index - 1)
-                    .cloned()
+                    .map(|(key, _)| key.clone())
                     .unwrap_or_default(),
             };
             shared.command(actions::SELECT_LIBRARY, Payload::Text(name));
@@ -923,7 +1095,10 @@ define_class!(
             let shared = self.ivars();
             let name = usize::try_from(acted_row(sender))
                 .ok()
-                .and_then(|row| shared.rows.borrow().get(row).map(|row| row.name.clone()));
+                .and_then(|row| match shared.rows.borrow().get(row) {
+                    Some(Row::Video(video)) => Some(video.key.clone()),
+                    _ => None,
+                });
             if let Some(name) = name {
                 shared.command(actions::SELECT_VIDEO, Payload::Text(name));
             }
@@ -951,13 +1126,21 @@ define_class!(
         #[unsafe(method(newFolder:))]
         fn new_folder(&self, _sender: &AnyObject) {
             let shared = self.ivars().clone();
-            dialogs::prompt_text(
+            let (groups, selected) = shared.target_groups();
+            let labels: Vec<String> = groups.iter().map(|g| g.label.clone()).collect();
+            dialogs::prompt_text_in(
                 &self.ivars().root,
                 "새 폴더",
                 "영상 폴더 안에 만들 폴더의 경로를 입력하세요(예: 강의/1주차).",
-                "",
+                &labels,
+                selected,
                 "만들기",
-                move |name| shared.command(actions::CREATE_FOLDER, Payload::Text(name)),
+                move |index, name| {
+                    if let Some(group) = groups.get(index) {
+                        let key = group_key(group, &name);
+                        shared.command(actions::CREATE_FOLDER, Payload::Text(key));
+                    }
+                },
             );
         }
 
@@ -968,11 +1151,11 @@ define_class!(
             dialogs::prompt_text(
                 &self.ivars().root,
                 "이름 변경",
-                &format!("‘{}’ 의 새 파일 이름을 입력하세요. 확장자를 빼면 원래 확장자를 붙입니다.", video.name),
+                &format!("‘{}’ 의 새 파일 이름을 입력하세요. 확장자를 빼면 원래 확장자를 붙입니다.", video.file_name),
                 &video.file_name,
                 "이름 변경",
                 move |new_name| {
-                    let body = json!({ "name": video.name, "newName": new_name });
+                    let body = json!({ "name": video.key, "newName": new_name });
                     shared.command(actions::RENAME_VIDEO, Payload::Text(body.to_string()));
                 },
             );
@@ -982,7 +1165,12 @@ define_class!(
         fn move_video(&self, _sender: &AnyObject) {
             let shared = self.ivars().clone();
             let Some(video) = shared.current() else { return };
-            let folders = shared.snapshot.borrow().folders.clone();
+            let folders = shared
+                .snapshot
+                .borrow()
+                .group(video.server.as_deref())
+                .map(|group| group.folders.clone())
+                .unwrap_or_default();
             let mut options = vec![TOP_LEVEL.to_string()];
             options.extend(folders.iter().cloned());
             let selected = folders
@@ -992,13 +1180,13 @@ define_class!(
             dialogs::choose(
                 &self.ivars().root,
                 "폴더로 이동",
-                &format!("‘{}’ 을(를) 옮길 폴더를 고르세요.", video.name),
+                &format!("‘{}’ 을(를) 옮길 폴더를 고르세요.", video.file_name),
                 &options,
                 selected,
                 "이동",
                 move |index| {
                     let folder = if index == 0 { String::new() } else { folders[index - 1].clone() };
-                    let body = json!({ "name": video.name, "folder": folder });
+                    let body = json!({ "name": video.key, "folder": folder });
                     shared.command(actions::MOVE_VIDEO, Payload::Text(body.to_string()));
                 },
             );
@@ -1013,20 +1201,28 @@ define_class!(
                 &format!("‘{}’ 을(를) 휴지통으로 옮길까요?", video.file_name),
                 "타임라인 파일도 함께 옮기고, 재생목록에서도 뺍니다.",
                 "휴지통으로 이동",
-                move || shared.command(actions::DELETE_VIDEO, Payload::Text(video.name.clone())),
+                move || shared.command(actions::DELETE_VIDEO, Payload::Text(video.key.clone())),
             );
         }
 
         #[unsafe(method(newPlaylist:))]
         fn new_playlist(&self, _sender: &AnyObject) {
             let shared = self.ivars().clone();
-            dialogs::prompt_text(
+            let (groups, selected) = shared.target_groups();
+            let labels: Vec<String> = groups.iter().map(|g| g.label.clone()).collect();
+            dialogs::prompt_text_in(
                 &self.ivars().root,
                 "새 재생목록",
-                "재생목록 이름을 입력하세요.",
-                "",
+                "재생목록 이름을 입력하세요. 재생목록에는 같은 서버의 영상만 넣을 수 있습니다.",
+                &labels,
+                selected,
                 "만들기",
-                move |name| shared.command(actions::CREATE_PLAYLIST, Payload::Text(name)),
+                move |index, name| {
+                    if let Some(group) = groups.get(index) {
+                        let key = group_key(group, &name);
+                        shared.command(actions::CREATE_PLAYLIST, Payload::Text(key));
+                    }
+                },
             );
         }
 
@@ -1034,17 +1230,27 @@ define_class!(
         fn add_to_playlist(&self, _sender: &AnyObject) {
             let shared = self.ivars().clone();
             let Some(video) = shared.current() else { return };
-            let (playlists, selected) = shared.playlist_choice();
-            let names = playlists.clone();
+            let playlists = shared
+                .snapshot
+                .borrow()
+                .group(video.server.as_deref())
+                .map(|group| group.playlists.clone())
+                .unwrap_or_default();
+            let library = shared.snapshot.borrow().library.clone();
+            let selected = playlists
+                .iter()
+                .position(|(key, _)| Some(key) == library.as_ref())
+                .unwrap_or(0);
+            let titles: Vec<String> = playlists.iter().map(|(_, name)| name.clone()).collect();
             dialogs::choose(
                 &self.ivars().root,
                 "재생목록에 추가",
                 &format!("‘{}’ 을(를) 더할 재생목록을 고르세요.", video.file_name),
-                &playlists,
+                &titles,
                 selected,
                 "추가",
                 move |index| {
-                    let body = json!({ "playlist": names[index], "name": video.name });
+                    let body = json!({ "playlist": playlists[index].0, "name": video.key });
                     shared.command(actions::ADD_TO_PLAYLIST, Payload::Text(body.to_string()));
                 },
             );
@@ -1055,7 +1261,7 @@ define_class!(
             let shared = self.ivars();
             let Some(video) = shared.current() else { return };
             let Some(playlist) = shared.snapshot.borrow().library.clone() else { return };
-            let body = json!({ "playlist": playlist, "name": video.name });
+            let body = json!({ "playlist": playlist, "name": video.key });
             shared.command(actions::REMOVE_FROM_PLAYLIST, Payload::Text(body.to_string()));
         }
 
@@ -1063,16 +1269,17 @@ define_class!(
         fn delete_playlist(&self, _sender: &AnyObject) {
             let shared = self.ivars().clone();
             let (playlists, selected) = shared.playlist_choice();
-            let names = playlists.clone();
+            let titles: Vec<String> = playlists.iter().map(|(_, title)| title.clone()).collect();
             dialogs::choose(
                 &self.ivars().root,
                 "재생목록 삭제",
                 "지울 재생목록을 고르세요. 영상 파일은 지우지 않습니다.",
-                &playlists,
+                &titles,
                 selected,
                 "삭제",
                 move |index| {
-                    shared.command(actions::DELETE_PLAYLIST, Payload::Text(names[index].clone()));
+                    let key = playlists[index].0.clone();
+                    shared.command(actions::DELETE_PLAYLIST, Payload::Text(key));
                 },
             );
         }
@@ -1090,7 +1297,39 @@ impl Shared {
         let row = usize::try_from(row).ok()?;
         if table.tag() == VIDEO_TABLE {
             let rows = shared.rows.borrow();
-            let video = rows.get(row)?;
+            let video = match rows.get(row)? {
+                Row::Video(video) => video,
+                Row::Header {
+                    title,
+                    detail,
+                    error,
+                } => {
+                    let title = label(title, mtm);
+                    title.setFont(Some(&NSFont::boldSystemFontOfSize(12.0)));
+                    let detail = secondary_label(detail, 11.0, mtm);
+                    detail.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                    detail.setToolTip(Some(&detail.stringValue()));
+                    if *error {
+                        detail.setTextColor(Some(&NSColor::systemRedColor()));
+                    }
+                    detail.setContentCompressionResistancePriority_forOrientation(
+                        1.0,
+                        objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
+                    );
+                    let stack = NSStackView::new(mtm);
+                    stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+                    stack.setSpacing(6.0);
+                    stack.setEdgeInsets(objc2_foundation::NSEdgeInsets {
+                        top: 2.0,
+                        left: 10.0,
+                        bottom: 2.0,
+                        right: 8.0,
+                    });
+                    stack.addArrangedSubview(&title);
+                    stack.addArrangedSubview(&detail);
+                    return Some(Retained::into_super(stack));
+                }
+            };
             let name = label(&video.file_name, mtm);
             name.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
             let stack = NSStackView::new(mtm);
@@ -1120,13 +1359,13 @@ impl Shared {
         }
     }
 
-    /// 재생목록 이름들과, 지금 보고 있는 재생목록의 위치(없으면 0).
-    fn playlist_choice(&self) -> (Vec<String>, usize) {
+    /// 재생목록 `(키, 표시 이름)` 들과, 지금 보고 있는 재생목록의 위치(없으면 0).
+    fn playlist_choice(&self) -> (Vec<(String, String)>, usize) {
         let snapshot = self.snapshot.borrow();
         let selected = snapshot
             .library
             .as_ref()
-            .and_then(|name| snapshot.playlists.iter().position(|p| p == name))
+            .and_then(|key| snapshot.playlists.iter().position(|(k, _)| k == key))
             .unwrap_or(0);
         (snapshot.playlists.clone(), selected)
     }

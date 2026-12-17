@@ -39,9 +39,25 @@ pub struct VideoEntry {
     pub timeline: Vec<Chapter>,
     /// 스크립트 타임라인(문장 단위).
     pub script: Vec<ScriptLine>,
+    /// 원격 영상이면 그 영상이 있는 서버 주소. 이 Mac 의 파일이면 `None`.
+    pub server: Option<String>,
+}
+
+/// 원격 항목(영상·재생목록·폴더)을 서버와 함께 가리키는 키: `<서버 주소>#<이름>`.
+/// 서버 주소에는 `#` 가 없으므로(`protocol::normalize_server`) 처음 `#` 에서 나눈다. 이 Mac 항목은 이름 그대로다.
+pub fn scoped_key(server: Option<&str>, name: &str) -> String {
+    match server {
+        Some(server) => format!("{server}#{name}"),
+        None => name.to_string(),
+    }
 }
 
 impl VideoEntry {
+    /// 화면과 명령이 이 영상을 가리키는 키(`scoped_key`). 여러 서버의 같은 이름을 구분한다.
+    pub fn key(&self) -> String {
+        scoped_key(self.server.as_deref(), &self.name)
+    }
+
     /// 로컬 파일이면 경로.
     pub fn path(&self) -> Option<&Path> {
         match &self.location {
@@ -144,6 +160,7 @@ pub fn scan_folder(root: &Path) -> Result<FolderScan, String> {
                     timeline: timeline.chapters,
                     script: timeline.script,
                     location: VideoLocation::File(path),
+                    server: None,
                 });
             }
         }

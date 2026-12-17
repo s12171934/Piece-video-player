@@ -195,6 +195,60 @@ pub fn normalize_server(text: &str) -> Result<String, String> {
     Ok(text.to_string())
 }
 
+/// 한 번에 연결하는 원격 서버의 최대 수. `web/player.js` 의 `MAX_SERVERS` 와 같아야 한다.
+pub const MAX_SERVERS: usize = 8;
+
+/// 여러 서버 주소(줄바꿈·쉼표·공백 구분)를 읽는다. 주소마다 `normalize_server` 로 맞추고 중복을 뺀다
+/// (대소문자 무시). 잘못된 주소는 `(주소, 이유)` 로 따로 돌려준다. `MAX_SERVERS` 를 넘는 주소도 잘못된
+/// 주소로 본다.
+pub fn parse_servers(text: &str) -> (Vec<String>, Vec<(String, String)>) {
+    let mut servers: Vec<String> = Vec::new();
+    let mut rejected = Vec::new();
+    for item in text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|item| !item.is_empty())
+    {
+        match normalize_server(item) {
+            Ok(server) if servers.iter().any(|s| s.eq_ignore_ascii_case(&server)) => {}
+            Ok(_) if servers.len() >= MAX_SERVERS => rejected.push((
+                item.to_string(),
+                format!("원격 서버는 최대 {MAX_SERVERS}개까지 지정할 수 있습니다"),
+            )),
+            Ok(server) => servers.push(server),
+            Err(error) => rejected.push((item.to_string(), error)),
+        }
+    }
+    (servers, rejected)
+}
+
+/// 목록에서 서버를 구분할 짧은 이름: 호스트의 첫 마디(`mac.tail0000.ts.net` → `mac`).
+/// IP 주소나 `localhost` 는 `호스트:포트` 그대로 쓴다. `servers` 안에서 이름이 겹치면 `호스트:포트` 로 쓴다.
+pub fn server_label(server: &str, servers: &[String]) -> String {
+    fn short(server: &str) -> (String, String) {
+        let authority = server
+            .split_once("://")
+            .map_or(server, |(_, rest)| rest)
+            .to_string();
+        let host = authority
+            .rsplit_once(':')
+            .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
+            .map_or(authority.as_str(), |(host, _)| host);
+        let numeric = host.chars().all(|c| c.is_ascii_digit() || c == '.') || host.contains(':');
+        let label = if numeric || !host.contains('.') {
+            authority.clone()
+        } else {
+            host.split('.').next().unwrap_or(host).to_string()
+        };
+        (label, authority)
+    }
+    let (label, authority) = short(server);
+    let clashes = servers
+        .iter()
+        .filter(|other| !other.eq_ignore_ascii_case(server))
+        .any(|other| short(other).0.eq_ignore_ascii_case(&label));
+    if clashes { authority } else { label }
+}
+
 pub fn api_url(server: &str, path: &str) -> String {
     format!("{server}{path}")
 }
@@ -238,5 +292,34 @@ mod tests {
             "https://h/videos/a%20b.mov"
         );
         assert_eq!(content_type("X.MOV"), "video/quicktime");
+    }
+
+    #[test]
+    fn several_servers_parse_dedupe_and_label() {
+        let (servers, rejected) = parse_servers(
+            "https://a.tail0000.ts.net:8443/\nhttps://B.tail0000.ts.net:8443, ftp://x \
+             https://A.tail0000.ts.net:8443  http://127.0.0.1:4000",
+        );
+        assert_eq!(
+            servers,
+            [
+                "https://a.tail0000.ts.net:8443",
+                "https://B.tail0000.ts.net:8443",
+                "http://127.0.0.1:4000"
+            ]
+        );
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].0, "ftp://x");
+        assert_eq!(server_label(&servers[0], &servers), "a");
+        assert_eq!(server_label(&servers[2], &servers), "127.0.0.1:4000");
+        let clash = vec![
+            "https://mac.tail0000.ts.net:8443".to_string(),
+            "https://mac.tail0000.ts.net:9443".to_string(),
+        ];
+        assert_eq!(server_label(&clash[1], &clash), "mac.tail0000.ts.net:9443");
+        let many: String = (0..10).map(|i| format!("https://m{i}.t.ts.net ")).collect();
+        let (servers, rejected) = parse_servers(&many);
+        assert_eq!((servers.len(), rejected.len()), (MAX_SERVERS, 2));
+        assert_eq!(parse_servers(" \n ,"), (Vec::new(), Vec::new()));
     }
 }
