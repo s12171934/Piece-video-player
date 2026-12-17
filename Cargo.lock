@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "video-player-appkit"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "block2",
  "module-api",
@@ -279,12 +279,13 @@ dependencies = [
  "objc2-av-foundation",
  "objc2-av-kit",
  "objc2-foundation",
+ "serde_json",
  "video-player",
 ]
 
 [[package]]
 name = "video-player-piece-runtime"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "dispatch2",
  "module-api",
@@ -292,6 +293,7 @@ dependencies = [
  "objc2",
  "video-player",
  "video-player-appkit",
+ "video-player-server",
 ]
 
 [[package]]

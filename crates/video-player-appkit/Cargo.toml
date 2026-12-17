@@ -1,24 +1,39 @@
 [package]
 name = "video-player-appkit"
-version = "0.0.2"
-description = "Video Player 의 AppKit·AVKit 화면 어댑터"
+version = "0.0.3"
+description = "Video Player 의 AppKit·AVKit 화면 어댑터(메인 화면·설정 화면)"
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
 module-api = { path = "../module-api" }
 video-player = { path = "../video-player" }
+serde_json = "1"
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "NSArray",
+    "NSIndexSet",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSString",
+    "NSURL",
+] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "block2",
-    "NSColor",
-    "NSParagraphStyle",
     "objc2-core-foundation",
+    "NSAlert",
     "NSApplication",
+    "NSBox",
     "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSClipView",
+    "NSColor",
     "NSControl",
     "NSFont",
     "NSLayoutAnchor",
@@ -27,10 +42,17 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSMenuItem",
     "NSOpenPanel",
     "NSPanel",
+    "NSParagraphStyle",
+    "NSPasteboard",
     "NSPopUpButton",
     "NSResponder",
     "NSSavePanel",
+    "NSScrollView",
+    "NSSearchField",
     "NSStackView",
+    "NSTableColumn",
+    "NSTableHeaderView",
+    "NSTableView",
     "NSText",
     "NSTextField",
     "NSUserInterfaceLayout",
