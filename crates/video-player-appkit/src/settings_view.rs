@@ -23,7 +23,7 @@ use serde_json::json;
 use std::{cell::RefCell, rc::Rc};
 use video_player::{
     PieceSettings, VideoPlayerState, actions,
-    config::{VIDEO_SIZES, keys},
+    config::{TTS_ENGINES, VIDEO_SIZES, keys},
     protocol::ShareState,
     tools::ToolCommand,
 };
@@ -32,6 +32,9 @@ const MIN_WIDTH: f64 = 520.0;
 const MIN_HEIGHT: f64 = 360.0;
 const LABEL_WIDTH: f64 = 130.0;
 const TTS_DEVICES: [&str; 2] = ["cpu", "mps"];
+/// 장치(cpu/mps)를 고를 수 있는 엔진. Supertonic(ONNX, CPU)과 Qwen3-TTS(MLX, Apple GPU)는
+/// 장치가 정해져 있어 `ttsDevice` 를 쓰지 않는다.
+const DEVICE_ENGINES: [&str; 2] = ["melotts", "kokoro-ko"];
 const TOOL_TITLES: [&str; 5] = [
     "상태 확인",
     "환경 세팅…",
@@ -59,6 +62,7 @@ impl TextSetting {
             keys::SHARE_PORT => settings.share_port.to_string(),
             keys::REMOTE_SERVER => settings.remote_server.clone().unwrap_or_default(),
             keys::TTS_SPEED => settings.tts_speed.clone(),
+            keys::TTS_VOICE => settings.tts_voice.clone(),
             _ => String::new(),
         }
     }
@@ -85,7 +89,10 @@ struct Shared {
     texts: Vec<TextSetting>,
     share: Retained<NSButton>,
     autoplay: Retained<NSButton>,
+    engine: Retained<NSPopUpButton>,
+    engine_hint: Retained<NSTextField>,
     device: Retained<NSPopUpButton>,
+    device_hint: Retained<NSTextField>,
     size: Retained<NSPopUpButton>,
     sizes: RefCell<Vec<String>>,
     server: Retained<NSTextField>,
@@ -265,6 +272,17 @@ impl SettingsSurface {
         autoplay.setButtonType(objc2_app_kit::NSButtonType::Switch);
         autoplay.setTitle(&ns("영상이 끝나면 목록의 다음 영상 재생"));
         // 영상 생성
+        let engine = NSPopUpButton::new(mtm);
+        for (_, title) in TTS_ENGINES {
+            engine.addItemWithTitle(&ns(title));
+        }
+        let engine_hint = wrapping("", mtm);
+        engine_hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        engine_hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        // 문구 폭이 설정 화면의 최소 폭을 넓히지 않도록 줄바꿈 폭을 정한다.
+        engine_hint.setPreferredMaxLayoutWidth(320.0);
+        let voice = text_field("비우면 엔진 기본 목소리", Some(200.0), mtm);
+        let device_hint = secondary_label("", 11.0, mtm);
         let speed = text_field("1.0", Some(80.0), mtm);
         let device = NSPopUpButton::new(mtm);
         for name in TTS_DEVICES {
@@ -311,12 +329,15 @@ impl SettingsSurface {
             Retained::into_super(Retained::into_super(section("재생", mtm))),
             Retained::into_super(row("", &[&autoplay], mtm)),
             Retained::into_super(Retained::into_super(section("영상 생성 옵션", mtm))),
+            Retained::into_super(row("TTS 엔진", &[&engine], mtm)),
+            Retained::into_super(row("", &[&engine_hint], mtm)),
+            Retained::into_super(row("목소리", &[&voice], mtm)),
             Retained::into_super(row(
                 "TTS 속도",
                 &[&speed, &secondary_label("0.5~2.0", 11.0, mtm)],
                 mtm,
             )),
-            Retained::into_super(row("TTS 장치", &[&device], mtm)),
+            Retained::into_super(row("TTS 장치", &[&device, &device_hint], mtm)),
             Retained::into_super(row("해상도", &[&size], mtm)),
             Retained::into_super(row("", &[&save, &save_hint], mtm)),
             Retained::into_super(Retained::into_super(section("영상 생성 도구", mtm))),
@@ -351,6 +372,7 @@ impl SettingsSurface {
             (keys::FOLDER, folder),
             (keys::SHARE_PORT, port),
             (keys::REMOTE_SERVER, remote),
+            (keys::TTS_VOICE, voice),
             (keys::TTS_SPEED, speed),
         ]
         .into_iter()
@@ -367,7 +389,10 @@ impl SettingsSurface {
             texts,
             share,
             autoplay,
+            engine,
+            engine_hint,
             device,
+            device_hint,
             size,
             sizes: RefCell::new(Vec::new()),
             server,
@@ -385,6 +410,7 @@ impl SettingsSurface {
                 (&*choose as &objc2_app_kit::NSControl, sel!(chooseFolder:)),
                 (&shared.share, sel!(toggleShare:)),
                 (&shared.autoplay, sel!(toggleAutoplay:)),
+                (&shared.engine, sel!(engineChanged:)),
                 (&shared.device, sel!(deviceChanged:)),
                 (&shared.size, sel!(sizeChanged:)),
                 (&save, sel!(save:)),
@@ -438,11 +464,28 @@ impl SettingsSurface {
         }
         set_checked(&shared.share, settings.share_tailscale);
         set_checked(&shared.autoplay, settings.autoplay_next);
+        let engine = TTS_ENGINES
+            .iter()
+            .position(|(name, _)| *name == settings.tts_engine)
+            .unwrap_or(0);
+        shared.engine.selectItemAtIndex(engine as isize);
+        let engine_title = TTS_ENGINES[engine].1;
+        shared.engine_hint.setStringValue(&ns(&format!(
+            "아래 ‘환경 세팅…’ 은 선택한 엔진({engine_title})을 설치합니다. 엔진을 바꾸면 다시 실행하세요."
+        )));
         let device = TTS_DEVICES
             .iter()
             .position(|name| *name == settings.tts_device)
             .unwrap_or(0);
         shared.device.selectItemAtIndex(device as isize);
+        let uses_device = DEVICE_ENGINES.contains(&settings.tts_engine.as_str());
+        shared.device.setEnabled(uses_device);
+        shared.device_hint.setStringValue(&ns(if uses_device {
+            ""
+        } else {
+            "이 엔진은 장치 설정을 쓰지 않습니다"
+        }));
+        shared.device_hint.setHidden(uses_device);
         let mut sizes: Vec<String> = VIDEO_SIZES.iter().map(|s| s.to_string()).collect();
         if !sizes.contains(&settings.video_size) {
             sizes.push(settings.video_size.clone());
@@ -604,6 +647,17 @@ define_class!(
         fn toggle_autoplay(&self, sender: &NSButton) {
             let on = sender.state() == NSControlStateValueOn;
             self.ivars().set(keys::AUTOPLAY_NEXT, if on { "true" } else { "false" });
+        }
+
+        #[unsafe(method(engineChanged:))]
+        fn engine_changed(&self, sender: &NSPopUpButton) {
+            let name = usize::try_from(sender.indexOfSelectedItem())
+                .ok()
+                .and_then(|index| TTS_ENGINES.get(index))
+                .map(|(name, _)| *name);
+            if let Some(name) = name {
+                self.ivars().set(keys::TTS_ENGINE, name);
+            }
         }
 
         #[unsafe(method(deviceChanged:))]

@@ -1,5 +1,6 @@
 //! 메인 화면(표면 `main`). 왼쪽 사이드바에서 영상을 고르고 관리하며, 오른쪽에서 재생하고
-//! 타임라인으로 이동한다.
+//! 타임라인으로 이동한다. 타임라인은 목차(슬라이드 제목)와 스크립트(내레이션 문장) 두 가지를
+//! 전환해 본다.
 
 use crate::{Send, add, dialogs, label, media, ns, secondary_label, set_text};
 use block2::RcBlock;
@@ -12,8 +13,9 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSBox, NSBoxType, NSButton, NSColor, NSControlTextEditingDelegate, NSFont, NSLayoutConstraint,
-    NSLineBreakMode, NSMenuItem, NSPopUpButton, NSScrollView, NSSearchField, NSStackView,
-    NSTableColumn, NSTableColumnResizingOptions, NSTableView, NSTableViewColumnAutoresizingStyle,
+    NSLineBreakMode, NSMenuItem, NSPopUpButton, NSScrollView, NSSearchField, NSSegmentStyle,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSStackView, NSTableColumn,
+    NSTableColumnResizingOptions, NSTableView, NSTableViewColumnAutoresizingStyle,
     NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSTextField,
     NSUserInterfaceLayoutOrientation, NSView,
 };
@@ -28,7 +30,10 @@ use std::{
     ptr::NonNull,
     rc::{Rc, Weak},
 };
-use video_player::{Source, TITLE, VideoLocation, VideoPlayerState, actions, protocol::Chapter};
+use video_player::{
+    Source, TITLE, VideoLocation, VideoPlayerState, actions,
+    protocol::{Chapter, ScriptLine},
+};
 
 const SIDEBAR_WIDTH: f64 = 250.0;
 /// 표면 최소 크기. 보드 계약의 상한(764×572pt)보다 작게 둔다.
@@ -38,6 +43,8 @@ const MIN_PLAYER_HEIGHT: f64 = 160.0;
 const TIMELINE_HEIGHT: f64 = 150.0;
 const VIDEO_TABLE: NSInteger = 1;
 const CHAPTER_TABLE: NSInteger = 2;
+/// 목차/스크립트 전환 버튼의 칸 이름(순서는 `TimelineMode` 와 같다).
+const MODE_LABELS: [&str; 2] = ["목차", "스크립트"];
 const ALL_VIDEOS: &str = "전체 영상";
 const NO_FOLDER: &str = "피스 설정에서 영상 폴더를 지정하세요";
 const TOP_LEVEL: &str = "(최상위)";
@@ -47,6 +54,38 @@ struct VideoRow {
     name: String,
     file_name: String,
     folder: String,
+}
+
+/// 타임라인 영역이 보여 주는 목록.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimelineMode {
+    /// 슬라이드 제목 목차(`VideoEntry.timeline`).
+    Chapters,
+    /// 내레이션 문장 단위 스크립트(`VideoEntry.script`).
+    Script,
+}
+
+impl TimelineMode {
+    fn segment(self) -> NSInteger {
+        match self {
+            Self::Chapters => 0,
+            Self::Script => 1,
+        }
+    }
+
+    /// 사용자가 고른 쪽이 비어 있으면 다른 쪽을 보인다. 둘 다 비면 `None`.
+    fn effective(self, has_chapters: bool, has_script: bool) -> Option<Self> {
+        match (self, has_chapters, has_script) {
+            (_, false, false) => None,
+            (Self::Chapters, true, _) | (Self::Script, true, false) => Some(Self::Chapters),
+            _ => Some(Self::Script),
+        }
+    }
+}
+
+thread_local! {
+    /// 마지막으로 고른 목차/스크립트. 표면을 다시 만들어도 이 프로세스(세션) 동안 유지한다.
+    static LAST_MODE: Cell<TimelineMode> = const { Cell::new(TimelineMode::Chapters) };
 }
 
 /// 관리 메뉴가 쓰는 마지막 상태.
@@ -90,13 +129,20 @@ struct Shared {
     placeholder: Retained<NSStackView>,
     hint: Retained<NSTextField>,
     timeline_title: Retained<NSTextField>,
+    timeline_mode: Retained<NSSegmentedControl>,
     timeline_scroll: Retained<NSScrollView>,
     timeline: Retained<NSTableView>,
     timeline_height: Retained<NSLayoutConstraint>,
     menu: RefCell<Vec<(Retained<NSMenuItem>, Need)>>,
     rows: RefCell<Vec<VideoRow>>,
     chapters: RefCell<Vec<Chapter>>,
-    active_chapter: Cell<Option<usize>>,
+    script: RefCell<Vec<ScriptLine>>,
+    /// 지금 표에 보이는 목록. 둘 다 비면 `None`.
+    shown_mode: Cell<Option<TimelineMode>>,
+    /// 강조한 행.
+    active_row: Cell<Option<usize>>,
+    /// 마지막으로 받은 재생 위치(초). 목록을 바꿀 때 바로 강조하는 데 쓴다.
+    position: Cell<f64>,
     snapshot: RefCell<Snapshot>,
     loaded: RefCell<Option<Loaded>>,
 }
@@ -183,6 +229,21 @@ impl VideoPlayerSurface {
         placeholder.addArrangedSubview(&title);
         placeholder.addArrangedSubview(&hint);
         let timeline_title = secondary_label("타임라인", 11.0, mtm);
+        timeline_title.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        timeline_title.setContentCompressionResistancePriority_forOrientation(
+            1.0,
+            objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
+        );
+        let timeline_mode = NSSegmentedControl::new(mtm);
+        timeline_mode.setSegmentCount(MODE_LABELS.len() as NSInteger);
+        for (index, title) in MODE_LABELS.iter().enumerate() {
+            timeline_mode.setLabel_forSegment(&ns(title), index as NSInteger);
+        }
+        timeline_mode.setTrackingMode(NSSegmentSwitchTracking::SelectOne);
+        timeline_mode.setSegmentStyle(NSSegmentStyle::Rounded);
+        timeline_mode.setControlSize(objc2_app_kit::NSControlSize::Small);
+        timeline_mode.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        timeline_mode.setSelectedSegment(LAST_MODE.get().segment());
         let (timeline_scroll, timeline) = make_table(mtm, CHAPTER_TABLE, 22.0);
         add(
             &root,
@@ -193,6 +254,7 @@ impl VideoPlayerSurface {
                 &player_view,
                 &placeholder,
                 &timeline_title,
+                &timeline_mode,
                 &timeline_scroll,
             ],
         );
@@ -272,18 +334,24 @@ impl VideoPlayerSurface {
             placeholder
                 .centerYAnchor()
                 .constraintEqualToAnchor(&player_view.centerYAnchor()),
-            timeline_title
+            timeline_mode
                 .topAnchor()
-                .constraintEqualToAnchor_constant(&player_view.bottomAnchor(), 6.0),
+                .constraintEqualToAnchor_constant(&player_view.bottomAnchor(), 5.0),
+            timeline_mode
+                .trailingAnchor()
+                .constraintEqualToAnchor_constant(&root.trailingAnchor(), -12.0),
+            timeline_title
+                .centerYAnchor()
+                .constraintEqualToAnchor(&timeline_mode.centerYAnchor()),
             timeline_title
                 .leadingAnchor()
                 .constraintEqualToAnchor_constant(&content, 12.0),
             timeline_title
                 .trailingAnchor()
-                .constraintEqualToAnchor_constant(&root.trailingAnchor(), -12.0),
+                .constraintLessThanOrEqualToAnchor_constant(&timeline_mode.leadingAnchor(), -8.0),
             timeline_scroll
                 .topAnchor()
-                .constraintEqualToAnchor_constant(&timeline_title.bottomAnchor(), 4.0),
+                .constraintEqualToAnchor_constant(&timeline_mode.bottomAnchor(), 5.0),
             timeline_scroll
                 .leadingAnchor()
                 .constraintEqualToAnchor(&content),
@@ -321,13 +389,17 @@ impl VideoPlayerSurface {
             placeholder,
             hint,
             timeline_title,
+            timeline_mode,
             timeline_scroll,
             timeline,
             timeline_height,
             menu: RefCell::new(Vec::new()),
             rows: RefCell::new(Vec::new()),
             chapters: RefCell::new(Vec::new()),
-            active_chapter: Cell::new(None),
+            script: RefCell::new(Vec::new()),
+            shown_mode: Cell::new(None),
+            active_row: Cell::new(None),
+            position: Cell::new(0.0),
             snapshot: RefCell::new(Snapshot::default()),
             loaded: RefCell::new(None),
         });
@@ -349,6 +421,10 @@ impl VideoPlayerSurface {
             }
             shared.videos.setAction(Some(sel!(videoClicked:)));
             shared.timeline.setAction(Some(sel!(chapterClicked:)));
+            shared.timeline_mode.setTarget(target);
+            shared
+                .timeline_mode
+                .setAction(Some(sel!(timelineModeChanged:)));
         }
         let menu_items: [(&str, Sel, Need); 8] = [
             ("새 폴더…", sel!(newFolder:), Need::Source),
@@ -547,6 +623,7 @@ impl VideoPlayerSurface {
             == location.as_ref();
         if !same {
             shared.unload();
+            shared.position.set(0.0);
             if let Some(location) = location {
                 Shared::load(&self.shared, location);
             }
@@ -568,30 +645,26 @@ impl VideoPlayerSurface {
             .placeholder
             .setHidden(shared.loaded.borrow().is_some());
 
-        // 타임라인.
-        let chapters = state
-            .current_video()
-            .map(|video| video.timeline.clone())
-            .unwrap_or_default();
+        // 타임라인: 목차와 스크립트.
+        let video = state.current_video();
+        let chapters = video.map(|v| v.timeline.clone()).unwrap_or_default();
+        let script = video.map(|v| v.script.clone()).unwrap_or_default();
+        let mut changed = false;
         if *shared.chapters.borrow() != chapters {
             *shared.chapters.borrow_mut() = chapters;
-            shared.active_chapter.set(None);
-            shared.timeline.reloadData();
-            unsafe { shared.timeline.deselectAll(None) };
+            changed = true;
         }
-        let empty = shared.chapters.borrow().is_empty();
-        shared
-            .timeline_title
-            .setStringValue(&ns(match (state.current.is_some(), empty) {
-                (false, _) => "타임라인",
-                (true, true) => "타임라인 없음",
-                (true, false) => "타임라인 — 누르면 그 시간으로 이동합니다",
-            }));
-        shared.timeline_scroll.setHidden(empty);
-        shared
-            .timeline_height
-            .setConstant(if empty { 0.0 } else { TIMELINE_HEIGHT });
+        if *shared.script.borrow() != script {
+            *shared.script.borrow_mut() = script;
+            changed = true;
+        }
+        shared.show_timeline(changed, state.current.is_some());
     }
+}
+
+/// 재생 위치 `seconds` 에 해당하는 행: 시작 시각이 지난 마지막 행.
+fn active_index(times: &[f64], seconds: f64) -> Option<usize> {
+    times.iter().rposition(|time| *time <= seconds + 0.05)
 }
 
 /// 눌린 행. 마우스가 아닌 동작(손쉬운 사용 등)이면 선택한 행.
@@ -681,21 +754,75 @@ impl Shared {
         }
     }
 
-    /// 재생 위치에 해당하는 타임라인 행을 강조한다.
+    /// 보여 줄 목록을 정하고(사용자 선택 → 비었으면 다른 쪽) 표와 제목·전환 버튼을 맞춘다.
+    /// `reload` 면 내용이 바뀐 것으로 보고 표를 다시 읽는다.
+    fn show_timeline(&self, reload: bool, has_video: bool) {
+        let has_chapters = !self.chapters.borrow().is_empty();
+        let has_script = !self.script.borrow().is_empty();
+        let chosen = LAST_MODE.get();
+        let mode = chosen.effective(has_chapters, has_script);
+        if reload || mode != self.shown_mode.get() {
+            self.shown_mode.set(mode);
+            self.active_row.set(None);
+            self.timeline.reloadData();
+            unsafe { self.timeline.deselectAll(None) };
+            self.highlight(self.position.get());
+        }
+        // 둘 다 있을 때만 전환 버튼을 보인다. 선택 표시는 지금 보이는 쪽.
+        self.timeline_mode.setHidden(!(has_chapters && has_script));
+        if let Some(mode) = mode {
+            self.timeline_mode.setSelectedSegment(mode.segment());
+        }
+        let title = match (has_video, mode) {
+            (false, _) => "타임라인",
+            (true, None) => "타임라인 없음",
+            (true, Some(TimelineMode::Chapters)) => "목차 — 누르면 그 시간으로 이동합니다",
+            (true, Some(TimelineMode::Script)) => "스크립트 — 누르면 그 문장으로 이동합니다",
+        };
+        self.timeline_title.setStringValue(&ns(title));
+        let empty = mode.is_none();
+        self.timeline_scroll.setHidden(empty);
+        self.timeline_height
+            .setConstant(if empty { 0.0 } else { TIMELINE_HEIGHT });
+    }
+
+    /// 지금 표에 보이는 목록의 시작 시각들.
+    fn times(&self) -> Vec<f64> {
+        match self.shown_mode.get() {
+            Some(TimelineMode::Chapters) => self.chapters.borrow().iter().map(|c| c.time).collect(),
+            Some(TimelineMode::Script) => self.script.borrow().iter().map(|l| l.time).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// 표의 한 행: 시각과 문구.
+    fn timeline_row(&self, row: usize) -> Option<(f64, String)> {
+        match self.shown_mode.get()? {
+            TimelineMode::Chapters => self
+                .chapters
+                .borrow()
+                .get(row)
+                .map(|c| (c.time, c.title.clone())),
+            TimelineMode::Script => self
+                .script
+                .borrow()
+                .get(row)
+                .map(|l| (l.time, l.text.clone())),
+        }
+    }
+
+    /// 재생 위치에 해당하는 타임라인 행을 강조한다. 스크립트는 현재 문장이 보이도록 스크롤한다.
     fn highlight(&self, seconds: f64) {
-        let index = self
-            .chapters
-            .borrow()
-            .iter()
-            .rposition(|chapter| chapter.time <= seconds + 0.05);
-        if index != self.active_chapter.get() {
-            self.active_chapter.set(index);
+        self.position.set(seconds);
+        let index = active_index(&self.times(), seconds);
+        if index != self.active_row.get() {
+            self.active_row.set(index);
             select_row(&self.timeline, index);
         }
     }
 
     fn seek(&self, row: usize) {
-        let Some(time) = self.chapters.borrow().get(row).map(|chapter| chapter.time) else {
+        let Some((time, _)) = self.timeline_row(row) else {
             return;
         };
         if let Some(loaded) = self.loaded.borrow().as_ref() {
@@ -733,7 +860,7 @@ define_class!(
             (if table.tag() == VIDEO_TABLE {
                 shared.rows.borrow().len()
             } else {
-                shared.chapters.borrow().len()
+                shared.times().len()
             }) as NSInteger
         }
     }
@@ -807,6 +934,18 @@ define_class!(
             if let Ok(row) = usize::try_from(acted_row(sender)) {
                 self.ivars().seek(row);
             }
+        }
+
+        #[unsafe(method(timelineModeChanged:))]
+        fn timeline_mode_changed(&self, sender: &NSSegmentedControl) {
+            let mode = match sender.selectedSegment() {
+                1 => TimelineMode::Script,
+                _ => TimelineMode::Chapters,
+            };
+            LAST_MODE.set(mode);
+            let shared = self.ivars();
+            let has_video = shared.snapshot.borrow().current.is_some();
+            shared.show_timeline(false, has_video);
         }
 
         #[unsafe(method(newFolder:))]
@@ -972,13 +1111,11 @@ impl Shared {
             }
             Some(Retained::into_super(stack))
         } else {
-            let chapters = shared.chapters.borrow();
-            let chapter = chapters.get(row)?;
-            let text = label(
-                &format!("  {}   {}", media::clock(chapter.time), chapter.title),
-                mtm,
-            );
+            let (time, title) = shared.timeline_row(row)?;
+            let text = label(&format!("  {}   {}", media::clock(time), title), mtm);
+            // 긴 문장은 말줄임하고, 마우스를 올리면 전체 문장을 보인다.
             text.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            text.setToolTip(Some(&ns(&title)));
             Some(Retained::into_super(Retained::into_super(text)))
         }
     }
@@ -999,5 +1136,30 @@ impl Controls {
     fn new(mtm: MainThreadMarker, shared: Rc<Shared>) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(shared);
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_mode_falls_back_to_the_other_list() {
+        use TimelineMode::*;
+        assert_eq!(Chapters.effective(true, true), Some(Chapters));
+        assert_eq!(Script.effective(true, true), Some(Script));
+        assert_eq!(Script.effective(true, false), Some(Chapters));
+        assert_eq!(Chapters.effective(false, true), Some(Script));
+        assert_eq!(Script.effective(false, false), None);
+    }
+
+    #[test]
+    fn active_index_is_last_started_row() {
+        let times = [0.0, 2.5, 5.0];
+        assert_eq!(active_index(&times, 0.0), Some(0));
+        assert_eq!(active_index(&times, 2.46), Some(1));
+        assert_eq!(active_index(&times, 4.9), Some(1));
+        assert_eq!(active_index(&times, 9.0), Some(2));
+        assert_eq!(active_index(&[1.0], 0.5), None);
     }
 }
