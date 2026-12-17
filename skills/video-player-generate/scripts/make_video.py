@@ -119,6 +119,14 @@ def engine_python(data, engine):
     return (base if engine == "melotts" else base / engine) / "venv/bin/python"
 
 
+def engine_voices(engine):
+    """tts.py --list-voices(표준 라이브러리만 써서 시스템 python 으로 된다)."""
+    tts = Path(__file__).resolve().parent / "tts.py"
+    result = subprocess.run([sys.executable, str(tts), "--engine", engine, "--list-voices"],
+                            capture_output=True, text=True)
+    return [line.split("\t", 1)[0] for line in result.stdout.splitlines() if line.strip()]
+
+
 def setting_or_default(data, key, default, parser):
     """설정 파일 값이 형식에 맞지 않으면 피스처럼 기본값을 쓴다."""
     value = read_setting(data, key)
@@ -509,6 +517,9 @@ def make_video(args):
         voice = ""  # 설정과 다른 엔진을 고르면 설정 목소리는 그 엔진 것이 아니므로 기본 목소리
     else:
         voice = setting_or_default(data, "ttsVoice", "", parse_voice)
+        if voice and voice.lower() not in [v.lower() for v in engine_voices(engine)]:
+            log("[설정] ttsVoice '{}' 는 {} 엔진 목소리가 아니어서 기본 목소리를 씁니다.".format(voice, engine))
+            voice = ""
     tts_options = (engine, voice, speed, device)
     name = output_name(args.output or spec.get("output") or scenes_path.stem)
     title = str(spec.get("title") or Path(name).stem)

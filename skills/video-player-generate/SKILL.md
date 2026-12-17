@@ -49,7 +49,7 @@ description: 한국어 내레이션 설명 영상을 만들어 Video Player 영�
 cat "$DATA/settings/modules/video-player/folder"
 ```
 
-`--engine` 으로 설정과 다른 엔진을 고르면 설정의 `ttsVoice` 는 쓰지 않고 그 엔진의 기본 목소리를 쓴다(`--voice` 를 함께 주면 그 목소리).
+`--engine` 으로 설정과 다른 엔진을 고르면 설정의 `ttsVoice` 는 쓰지 않고 그 엔진의 기본 목소리를 쓴다(`--voice` 를 함께 주면 그 목소리). 설정의 `ttsVoice` 가 그 엔진에 없는 목소리여도 경고를 내고 기본 목소리를 쓴다(명령행 `--voice` 로 준 없는 목소리는 오류).
 
 `folder` 가 비어 있으면 사용자에게 피스 설정에서 영상 폴더를 고르게 하거나 `--folder` 를 받는다.
 
