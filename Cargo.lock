@@ -284,6 +284,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "video-player-harness"
+version = "0.0.3"
+dependencies = [
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "video-player-piece-runtime",
+]
+
+[[package]]
 name = "video-player-piece-runtime"
 version = "0.0.3"
 dependencies = [

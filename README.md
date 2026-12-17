@@ -34,6 +34,7 @@ Peace Piece 보드용 **Video Player** 피스다. 설정한 영상 폴더(하위
 | `crates/video-player-appkit` | macOS 메인·설정 화면 |
 | `crates/peace-piece-runtime` | 실행 인터페이스 버전 1 `cdylib`(`start`·`view`·`settings_view`·`stop`·`background_start`·`background_stop` 등) |
 | `skills/video-player-generate` | 영상 생성 스킬: `setup-env.sh`(환경 세팅), `make_video.py`(장면 JSON → 내레이션 영상 + 슬라이드 목차 타임라인), `link-skill.sh`(`~/.claude/skills`·`~/.agents/skills` 링크). 런타임에 내장되어 `<데이터 폴더>/skills/` 에 풀린다 |
+| `crates/video-player-harness` | 보드 없이 런타임을 같은 프로세스에서 불러 메인·설정 창과 백그라운드 서버를 띄우는 테스트 호스트(macOS) |
 | `web/` | iPhone 웹 피스 |
 
 ## 배포
@@ -41,6 +42,9 @@ Peace Piece 보드용 **Video Player** 피스다. 설정한 영상 폴더(하위
 `piece.json`의 `version`은 두 플랫폼이 공유한다. 배포할 변경이 있으면 값을 올리고, 그 커밋을 main에 push한 뒤 같은 값의 태그(`v0.0.3`)를 push한다. `.github/workflows/piece-release.yml`(보드 `templates/piece-release.yml` 복사본)이 Apple Silicon용 `piece-runtime.dylib`를 빌드해 릴리스에 올린다. 릴리스를 받지 못하면 보드가 `runtimeBuild.manifestPath`와 `Cargo.lock`으로 소스 빌드한다.
 
 ```sh
+# 보드 없이 실행(테스트 호스트). 데이터 폴더 기본값: ~/Library/Application Support/video-player-harness
+cargo run -p video-player-harness -- --folder <영상 폴더> [--data-dir <폴더>] [--no-background]
+
 cargo test --workspace
 cargo build --locked --release --manifest-path crates/peace-piece-runtime/Cargo.toml
 ```

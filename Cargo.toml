@@ -5,6 +5,7 @@ members = [
     "crates/module-host",
     "crates/video-player",
     "crates/video-player-server",
+    "crates/video-player-harness",
     "crates/video-player-appkit",
     "crates/peace-piece-runtime",
 ]
