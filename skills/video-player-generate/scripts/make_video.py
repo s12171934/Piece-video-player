@@ -31,7 +31,11 @@ KEG_DIRS = ["/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin
 FPS = 30
 LEAD = 0.4  # 장면 시작 뒤 내레이션까지의 여유(초)
 TAIL = 0.8  # 내레이션 뒤 다음 장면까지의 여유(초)
-SENTENCE_GAP = 0.3  # 문장과 문장 사이 무음(초)
+SENTENCE_GAP = 0.3  # 문장과 문장 사이 무음(초). 문장 앞뒤에 남기는 EDGE 와 합쳐 약 0.4초 쉰다
+EDGE = 0.05  # 문장 앞뒤 무음을 자르고 남기는 여유(초)
+# 앞 무음 자르기 → 뒤집어 다시 자르기(= 뒤 무음) → 원래 방향. -50dB 보다 작은 소리를 무음으로 본다.
+TRIM_FILTER = ("silenceremove=start_periods=1:start_threshold=-50dB:start_silence={0},areverse,"
+               "silenceremove=start_periods=1:start_threshold=-50dB:start_silence={0},areverse").format(EDGE)
 DEFAULT_BACKGROUND = "#1E2A44"
 TIMELINE_VERSION = 2  # crates/video-player/src/protocol.rs 의 TIMELINE_VERSION
 # crates/video-player/src/config.rs 의 TTS_ENGINES 와 같다. (이름, 진행 표시)
@@ -396,6 +400,15 @@ def synthesize(scenes, work, data, tts_options, ffmpeg, ffprobe):
 
     voices = []
     for scene, sentences, files in plan:
+        # 엔진마다 문장 앞뒤 무음 길이가 다르다(0.1~0.7초). 잘라서 문장 시작 = 실제 말 시작에 맞춘다.
+        trimmed = []
+        for path in files:
+            out = path.with_suffix(".trim.wav")
+            run([ffmpeg, "-hide_banner", "-y", "-nostdin", "-i", str(path), "-af", TRIM_FILTER,
+                 "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(out)], "문장 무음 자르기({})".format(path.name))
+            # 무음뿐인 결과(엔진 오류 등)는 원본을 쓴다.
+            trimmed.append(out if wav_length(out, ffprobe) > 0.05 else path)
+        files = trimmed
         lengths = [wav_length(f, ffprobe) for f in files]
         voice_file = work / "voice_{:02d}.wav".format(scene["index"])
         inputs, graph = [], []

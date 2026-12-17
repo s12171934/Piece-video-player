@@ -109,9 +109,13 @@ def change_tempo(path, speed):
 
 
 def engine_models_dir():
-    """<엔진 폴더>/venv 의 python 이면 <엔진 폴더>/models, 아니면 None(기본 캐시)."""
+    """<엔진 폴더>/venv 의 python 이면 <엔진 폴더>/models, 아니면 None(기본 캐시).
+    setup-env.sh 가 합성 확인 표식(<엔진 폴더>/ready)을 남겼으면 모델을 이미 받은 것이므로
+    Hugging Face 를 오프라인으로 읽는다(네트워크 재확인이 수십 초씩 멈추는 일을 막는다)."""
     prefix = Path(sys.prefix)
     if prefix.name == "venv" and prefix != Path(sys.base_prefix):
+        if (prefix.parent / "ready").is_file() and (prefix.parent / "models").is_dir():
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
         return prefix.parent / "models"
     return None
 
@@ -178,6 +182,8 @@ class KokoroEngine:
         self.voice = torch.load(hf_hub_download(CANORA_REPO, "voices/{}.pt".format(voice)), weights_only=True)
 
     def synthesize(self, text, out, speed):
+        if re.search(r"[A-Za-z]", text):
+            log("[tts] 주의: kokoro-ko 는 영문을 한 글자씩 읽습니다. 한글로 쓰면 낫습니다: {}".format(text))
         parts = []
         # 한 번에 500 음소 안팎까지 된다. 문장마다 나눠 합성한다.
         for sentence in split_sentences(text):
