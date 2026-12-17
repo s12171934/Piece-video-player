@@ -1,6 +1,6 @@
 [package]
 name = "video-player-piece-runtime"
-version = "0.0.3"
+version = "0.0.4"
 description = "Peace Piece 보드가 로드하는 실행 인터페이스(C ABI cdylib)"
 edition.workspace = true
 publish.workspace = true

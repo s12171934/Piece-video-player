@@ -1,6 +1,6 @@
 [package]
 name = "video-player-harness"
-version = "0.0.3"
+version = "0.0.4"
 description = "보드 없이 Video Player 모듈을 런타임 그대로 띄워 보는 테스트 호스트(macOS)"
 edition.workspace = true
 publish.workspace = true

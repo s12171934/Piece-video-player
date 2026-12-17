@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "video-player",
   "title": "Video Player",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "entryPoint": "crates/video-player/src/lib.rs",
   "runtimeRelease": {
     "asset": "piece-runtime.dylib"
