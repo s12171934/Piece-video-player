@@ -263,6 +263,9 @@ pub fn parse_proxy(text: &str, dns: &str, port: u16) -> Result<Option<String>, S
 fn run(cli: &Path, args: &[&str]) -> Result<String, String> {
     let mut child = Command::new(cli)
         .args(args)
+        // 앱 번들의 `Tailscale` 실행 파일은 터미널이 없으면(launchd 의 백그라운드 서비스 등) GUI 로 뜨려다
+        // "The Tailscale GUI failed to start" 를 출력한다. 이 변수가 있으면 항상 CLI 로 동작한다.
+        .env("TAILSCALE_BE_CLI", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

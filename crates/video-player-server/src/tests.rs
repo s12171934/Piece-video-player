@@ -56,6 +56,8 @@ fn fake_cli(dir: &Path) -> PathBuf {
         &script,
         r#"#!/bin/sh
 dir="$(dirname "$0")"
+# 실제 앱 번들 CLI 처럼: 터미널 없이 TAILSCALE_BE_CLI 가 없으면 GUI 로 뜨려다 실패한다.
+if [ "$TAILSCALE_BE_CLI" != 1 ]; then echo "The Tailscale GUI failed to start"; exit 1; fi
 echo "$*" >> "$dir/log"
 case "$1 $2" in
   "status --json") cat "$dir/status.json" ;;
