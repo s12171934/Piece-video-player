@@ -42,6 +42,8 @@ LEAD = 0.4  # 장면 시작 뒤 내레이션까지의 여유(초)
 TAIL = 0.8  # 내레이션 뒤 다음 장면까지의 여유(초)
 SENTENCE_GAP = 0.3  # 문장과 문장 사이 무음(초). 문장 앞뒤에 남기는 EDGE 와 합쳐 약 0.4초 쉰다
 EDGE = 0.05  # 문장 앞뒤 무음을 자르고 남기는 여유(초)
+LOUDNESS = -21.0  # 문장마다 맞추는 평균 음량(dB). 엔진이 문장마다 음량을 달리 내므로(최대 약 10dB 차) 맞춘다
+PEAK = 0.93  # 음량을 올린 뒤 넘지 않게 하는 최고 진폭
 # 앞 무음 자르기 → 뒤집어 다시 자르기(= 뒤 무음) → 원래 방향. -50dB 보다 작은 소리를 무음으로 본다.
 TRIM_FILTER = ("silenceremove=start_periods=1:start_threshold=-50dB:start_silence={0},areverse,"
                "silenceremove=start_periods=1:start_threshold=-50dB:start_silence={0},areverse").format(EDGE)
@@ -56,7 +58,7 @@ PARALLEL_BROWSERS = 4
 TIMELINE_VERSION = 2  # crates/video-player/src/protocol.rs 의 TIMELINE_VERSION
 # crates/video-player/src/config.rs 의 TTS_ENGINES 와 같다. (이름, 진행 표시)
 TTS_ENGINES = [("melotts", "MeloTTS KR"), ("supertonic", "Supertonic 3"),
-               ("kokoro-ko", "Kokoro 한국어(Canora)"), ("qwen3", "Qwen3-TTS 0.6B(MLX)")]
+               ("kokoro-ko", "Kokoro 한국어(Canora)"), ("qwen3", "Qwen3-TTS 1.7B(MLX)")]
 DEVICE_ENGINES = ("melotts", "kokoro-ko")  # ttsDevice(cpu|mps)를 쓰는 엔진
 VOICE = re.compile(r"^[A-Za-z0-9_.-]{0,64}$")
 COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
@@ -479,7 +481,8 @@ def synthesize(scenes, work, data, tts_options, ffmpeg, ffprobe):
             run([ffmpeg, "-hide_banner", "-y", "-nostdin", "-i", str(path), "-af", TRIM_FILTER,
                  "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(out)], "문장 무음 자르기({})".format(path.name))
             # 무음뿐인 결과(엔진 오류 등)는 원본을 쓴다.
-            trimmed.append(out if wav_length(out, ffprobe) > 0.05 else path)
+            source = out if wav_length(out, ffprobe) > 0.05 else path
+            trimmed.append(level_sentence(ffmpeg, source))
         files = trimmed
         lengths = [wav_length(f, ffprobe) for f in files]
         voice_file = work / "voice_{:02d}.wav".format(scene["index"])
@@ -495,6 +498,26 @@ def synthesize(scenes, work, data, tts_options, ffmpeg, ffprobe):
             "장면 {} 음성 잇기".format(scene["index"]))
         voices.append((voice_file, sentences, lengths))
     return voices
+
+
+def mean_volume(ffmpeg, path):
+    output = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-i", str(path), "-af", "volumedetect", "-f", "null", "-"],
+                            capture_output=True, text=True).stderr
+    match = re.search(r"mean_volume:\s*(-?[0-9.]+) dB", output)
+    return float(match.group(1)) if match else None
+
+
+def level_sentence(ffmpeg, path):
+    """문장 음성의 평균 음량을 LOUDNESS 에 맞추고, 올린 소리가 깨지지 않게 PEAK 로 제한한다."""
+    level = mean_volume(ffmpeg, path)
+    if level is None or level < -70:
+        return path
+    gain = max(-12.0, min(12.0, LOUDNESS - level))
+    out = path.with_name(path.stem.replace(".trim", "") + ".level.wav")
+    run([ffmpeg, "-hide_banner", "-y", "-nostdin", "-i", str(path), "-af",
+         "volume={:.2f}dB,alimiter=limit={}:level=disabled".format(gain, PEAK),
+         "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(out)], "문장 음량 맞추기({})".format(path.name))
+    return out
 
 
 def render_scene(ffmpeg, scene, voice, voice_length, cues, work, size, total):

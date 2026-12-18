@@ -63,7 +63,7 @@ Peace Piece 보드용 **Video Player** 피스다. 설정한 영상 폴더(하위
 
 ## 배포
 
-`piece.json`의 `version`은 두 플랫폼이 공유한다. 배포할 변경이 있으면 값을 올리고, 그 커밋을 main에 push한 뒤 같은 값의 태그(`v0.0.12`)를 push한다. `.github/workflows/piece-release.yml`(보드 `templates/piece-release.yml` 복사본)이 Apple Silicon용 `piece-runtime.dylib`를 빌드해 릴리스에 올린다. 릴리스를 받지 못하면 보드가 `runtimeBuild.manifestPath`와 `Cargo.lock`으로 소스 빌드한다.
+`piece.json`의 `version`은 두 플랫폼이 공유한다. 배포할 변경이 있으면 값을 올리고, 그 커밋을 main에 push한 뒤 같은 값의 태그(`v0.0.13`)를 push한다. `.github/workflows/piece-release.yml`(보드 `templates/piece-release.yml` 복사본)이 Apple Silicon용 `piece-runtime.dylib`를 빌드해 릴리스에 올린다. 릴리스를 받지 못하면 보드가 `runtimeBuild.manifestPath`와 `Cargo.lock`으로 소스 빌드한다.
 
 ```sh
 # 보드 없이 실행(테스트 호스트). 데이터 폴더 기본값: ~/Library/Application Support/video-player-harness

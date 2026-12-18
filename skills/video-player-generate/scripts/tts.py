@@ -6,7 +6,7 @@
   tts.py --engine kokoro-ko --list-voices      # 목소리 목록(모델을 올리지 않는다)
 
 엔진: melotts(MeloTTS KR), supertonic(Supertonic 3, ONNX), kokoro-ko(Kokoro-82M 기반 Canora 한국어),
-qwen3(Qwen3-TTS 0.6B CustomVoice, MLX, Apple Silicon 전용). --voice 를 비우면 엔진 기본 목소리.
+qwen3(Qwen3-TTS 1.7B CustomVoice, MLX, Apple Silicon 전용). --voice 를 비우면 엔진 기본 목소리.
 --device(cpu|mps)는 melotts·kokoro-ko 만 쓰고 나머지는 무시한다(supertonic 은 CPU, qwen3 는 MLX 가 GPU 를 쓴다).
 
 melotts 가 아닌 엔진의 모델은 <엔진 폴더>/models 에 받는다(<엔진 폴더>/venv 의 python 으로 실행할 때).
@@ -31,7 +31,7 @@ ENGINES = {
     "supertonic": {"label": "Supertonic 3",
                    "voices": ["F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5"]},
     "kokoro-ko": {"label": "Kokoro 한국어(Canora)", "voices": ["seoyeon", "minjun"]},
-    "qwen3": {"label": "Qwen3-TTS 0.6B",
+    "qwen3": {"label": "Qwen3-TTS 1.7B",
               "voices": ["sohee", "vivian", "serena", "uncle_fu", "dylan", "eric", "ryan", "aiden", "ono_anna"]},
 }
 VOICE_NOTES = {
@@ -45,7 +45,9 @@ VOICE_NOTES = {
 }
 DEFAULT_ENGINE = "melotts"
 CANORA_REPO = "empiriolabsai/canora-korean"
-QWEN3_MODEL = os.environ.get("VIDEO_PLAYER_QWEN3_MODEL", "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit")
+# 1.7B bf16: 0.6B 8bit 보다 문장 사이 속도·음높이 편차가 1/3~1/2 로 작고 평서문 끝이 자연스럽게 내려간다(2026-12-18 측정).
+# 1.7B 8bit 는 bf16 보다 편차가 커서 쓰지 않는다. 처음 쓸 때 약 3.8GB 를 내려받는다.
+QWEN3_MODEL = os.environ.get("VIDEO_PLAYER_QWEN3_MODEL", "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16")
 SENTENCE_GAP = 0.3  # 엔진이 문장을 나누지 않을 때 한 작업 안의 문장 사이 무음(초)
 
 
@@ -210,6 +212,12 @@ class Qwen3Engine:
         models = engine_models_dir()
         if models:
             os.environ.setdefault("HF_HOME", str(models))
+            # 기본 모델이 바뀌었거나(0.6B → 1.7B) 아직 받지 않은 모델이면 오프라인 표식을 풀고 내려받는다.
+            snapshots = Path(os.environ["HF_HOME"]) / "hub" / ("models--" + QWEN3_MODEL.replace("/", "--")) / "snapshots"
+            if not (snapshots.is_dir() and any(snapshots.iterdir())):
+                os.environ["HF_HUB_OFFLINE"] = "0"
+                print("[qwen3] 모델을 처음 내려받습니다: {}(약 3.8GB, 몇 분 걸릴 수 있음)".format(QWEN3_MODEL),
+                      file=sys.stderr, flush=True)
         import mlx.core as mx
         from mlx_audio.tts.utils import load_model
 

@@ -164,6 +164,7 @@ def parse_layout(raw, where, sentence_count):
         raise SlideError("{}.bulletStyle 은 {} 중 하나여야 합니다: {}".format(where, "·".join(BULLET_STYLES), style))
     result = {"kind": kinds[0] if kinds else None, "layout": layout, "reveal": reveal, "items": [], "bulletStyle": style,
               "subtitle": text(raw.get("subtitle"), where + ".subtitle", 120, required=False),
+              "kicker": text(raw.get("kicker"), where + ".kicker", 60, required=False),
               "caption": text(raw.get("caption"), where + ".caption", 120, required=False)}
     kind = result["kind"]
     ats = []
@@ -263,7 +264,8 @@ def assign_at(ats, sentence_count):
 
 def uses_slides(deck, layouts):
     """브라우저 렌더러가 꼭 있어야 하는 장면 JSON 인가(새 필드를 썼는가)."""
-    return deck["fancy"] or any(l["kind"] or l["subtitle"] or l["caption"] or l["layout"] != "auto" for l in layouts)
+    return deck["fancy"] or any(l["kind"] or l["subtitle"] or l["caption"] or l.get("kicker") or l["layout"] != "auto"
+                                for l in layouts)
 
 
 # ---------- 단계 ----------
@@ -406,6 +408,7 @@ th{text-align:left;color:var(--muted);font-weight:600;font-size:.82em;padding:.5
 td{padding:.55em .8em;border-bottom:1px solid var(--line)}
 tr.current td{background:color-mix(in srgb, var(--accent) 18%, transparent);font-weight:700}
 .cover{position:absolute;left:8vw;right:8vw;top:0;bottom:16vh;display:flex;flex-direction:column;justify-content:center}
+.head .kicker{font-size:2.4vmin;color:#FFC857;font-weight:800;letter-spacing:.04em;margin-bottom:1vh}
 .cover .kicker{font-size:2.8vmin;color:#FFC857;font-weight:800;letter-spacing:.04em;margin-bottom:2vh}
 .cover h1{font-size:calc(var(--hfit,1)*12vmin);font-weight:900;background:linear-gradient(180deg,var(--fg) 35%,color-mix(in srgb, var(--accent) 60%, var(--fg)));-webkit-background-clip:text;color:transparent}
 .cover.withimg h1{font-size:calc(var(--hfit,1)*10vmin)}
@@ -548,7 +551,8 @@ def slide_html(deck, scene, layout, state, total):
     style = layout.get("bulletStyle") or deck.get("bulletStyle") or "cards"
     body = body_markup(scene, layout, state, style, split=bool(image))
     if layout["layout"] == "cover" or (not body and not image):
-        kicker = '<div class="kicker">{}</div>'.format(html.escape(scene["section"])) if scene["section"] else ""
+        label = layout.get("kicker") or scene["section"]
+        kicker = '<div class="kicker">{}</div>'.format(html.escape(label)) if label else ""
         top = '<div class="top"><div></div><div class="page">{}</div></div>'.format(
             "{} / {}".format(scene["index"], total) if deck["pageNumbers"] else "")
         # 표지에 이미지가 있으면 제목은 왼쪽, 사진은 오른쪽(세로 영상은 아래).
@@ -565,8 +569,9 @@ def slide_html(deck, scene, layout, state, total):
             inner = '<div class="only">{}{}</div>'.format(image, caption)
         else:
             inner = '<div class="main">{}</div>'.format(body)
-        content = '<div class="head"><h1>{}</h1>{}</div><div class="body{}">{}</div>'.format(
-            html.escape(scene["heading"]), subtitle, " split" if split else "", inner)
+        kick = '<div class="kicker">{}</div>'.format(html.escape(layout["kicker"])) if layout.get("kicker") else ""
+        content = '<div class="head">{}<h1>{}</h1>{}</div><div class="body{}">{}</div>'.format(
+            kick, html.escape(scene["heading"]), subtitle, " split" if split else "", inner)
     return ('<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>:root{{{}}}{}{}</style></head>'
             '<body><div class="aurora"><i></i><i></i><i></i><b></b></div>{}{}{}{}</body></html>').format(
                 variables, CSS, deck["css"], top, content, progress, FIT)
@@ -587,7 +592,7 @@ function clamp(p){return p<0?0:p>1?1:p;}
 function ease(p){p=clamp(p);return 1-Math.pow(1-p,3);}
 function back(p){p=clamp(p);var c=1.5;return 1+(c+1)*Math.pow(p-1,3)+c*Math.pow(p-1,2);}
 function q(s){return [].slice.call(document.querySelectorAll(s));}
-var items=q(D.selector), heads=q('.head h1,.cover .kicker,.cover h1'), subs=q('.head .sub,.cover .sub,.cover .rule'),
+var items=q(D.selector), heads=q('.head .kicker,.head h1,.cover .kicker,.cover h1'), subs=q('.head .sub,.cover .sub,.cover .rule'),
     imgs=q('.side img,.only img,.coverimg img'), caps=q('.caption'), lines=q('pre .ln'), bar=document.querySelector('.progress'),
     box=q('.codebox,.quotebox,.tablebox');
 var values=items.map(function(el){var v=el.querySelector('.v');if(!v)return null;var m=v.textContent.match(/^([0-9][0-9,]*)(\\.[0-9]+)?(.*)$/);
