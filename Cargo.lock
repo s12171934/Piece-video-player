@@ -260,7 +260,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "video-player"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "module-api",
  "module-host",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "video-player-appkit"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "block2",
  "module-api",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "video-player-harness"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "video-player-piece-runtime"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "dispatch2",
  "module-api",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "video-player-server"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "module-host",
  "objc2-foundation",
