@@ -6,6 +6,7 @@
 """
 
 import html
+import json
 import os
 import re
 import shutil
@@ -314,7 +315,7 @@ def inline(value):
 CSS = """
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{width:100vw;height:100vh;overflow:hidden}
-body{background:var(--bg);color:var(--fg);font-family:"Apple SD Gothic Neo","Pretendard","Noto Sans KR",sans-serif;-webkit-font-smoothing:antialiased}
+body{background:var(--bg);color:var(--fg);word-break:keep-all;font-family:"Apple SD Gothic Neo","Pretendard","Noto Sans KR",sans-serif;-webkit-font-smoothing:antialiased}
 /* 배경: 강조색·보라·청록 오로라와 옅은 점 격자 */
 .aurora{position:absolute;inset:0;overflow:hidden;z-index:-1}
 .aurora i{position:absolute;border-radius:50%;filter:blur(9vmin);opacity:var(--glow)}
@@ -569,3 +570,102 @@ def slide_html(deck, scene, layout, state, total):
     return ('<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>:root{{{}}}{}{}</style></head>'
             '<body><div class="aurora"><i></i><i></i><i></i><b></b></div>{}{}{}{}</body></html>').format(
                 variables, CSS, deck["css"], top, content, progress, FIT)
+
+
+# ---------- 프레임 렌더링(움직이는 슬라이드) ----------
+
+ENTER = 1.0  # 장면이 열릴 때 제목·본문이 들어오는 구간(초). 항목이 많으면 조금 늘어난다
+STEP = 0.7  # 단계(요점 등장·강조)가 바뀐 뒤 움직이는 구간(초)
+COUNT = 1.0  # 숫자 타일 값이 올라가는 구간(초)
+
+MOTION = """
+<script>
+// 시각 t(초)의 화면을 결정적으로 그린다. 같은 t 면 늘 같은 화면이다(전환 효과는 CSS transition 을 쓰지 않는다).
+(function(){
+var D = window.MOTION;
+function clamp(p){return p<0?0:p>1?1:p;}
+function ease(p){p=clamp(p);return 1-Math.pow(1-p,3);}
+function back(p){p=clamp(p);var c=1.5;return 1+(c+1)*Math.pow(p-1,3)+c*Math.pow(p-1,2);}
+function q(s){return [].slice.call(document.querySelectorAll(s));}
+var items=q(D.selector), heads=q('.head h1,.cover .kicker,.cover h1'), subs=q('.head .sub,.cover .sub,.cover .rule'),
+    imgs=q('.side img,.only img,.coverimg img'), caps=q('.caption'), lines=q('pre .ln'), bar=document.querySelector('.progress'),
+    box=q('.codebox,.quotebox,.tablebox');
+var values=items.map(function(el){var v=el.querySelector('.v');if(!v)return null;var m=v.textContent.match(/^([0-9][0-9,]*)(\\.[0-9]+)?(.*)$/);
+  return m?{el:v,n:parseFloat((m[1]+(m[2]||'')).replace(/,/g,'')),dec:(m[2]||'').length-1,comma:m[1].indexOf(',')>=0,rest:m[3]}:null;});
+function sentenceAt(t){var s=0;for(var i=0;i<D.starts.length;i++){if(D.starts[i]<=t+1e-6)s=i+1;}return s;}
+// 항목이 '지금' 인 구간: 자기 문장 시작부터 다음 항목이 나오는 문장 시작까지.
+function curWeight(i,t){
+  if(D.reveal==='none')return 0;
+  var a=D.at[i], on=D.starts[a-1], later=D.at.filter(function(x){return x>a;}), off=later.length?D.starts[Math.min.apply(null,later)-1]:1e9;
+  if(t<on)return 0; if(t<off)return ease((t-on)/0.35); return 1-ease((t-off)/0.35);
+}
+function appear(i){return D.reveal==='build'?D.starts[D.at[i]-1]:0.35+i*0.12;}
+function fmt(v,x){var s=x.dec>0?v.toFixed(x.dec):String(Math.round(v));if(x.comma)s=s.replace(/\\B(?=(\\d{3})+(?!\\d))/g,',');return s+x.rest;}
+window.render=function(t){
+  heads.forEach(function(el,k){var p=ease((t-k*0.08)/0.6);el.style.opacity=p;el.style.transform='translateY('+((1-p)*3.2)+'vh)';});
+  subs.forEach(function(el,k){var p=ease((t-0.15-k*0.08)/0.6);el.style.opacity=p;el.style.transform='translateY('+((1-p)*2)+'vh)';});
+  imgs.forEach(function(el){var p=ease((t-0.25)/0.8);el.style.opacity=p;el.style.transform='scale('+(0.94+0.06*p)+')';});
+  caps.forEach(function(el){el.style.opacity=ease((t-0.6)/0.5);});
+  box.forEach(function(el){var p=ease((t-0.3)/0.7);el.style.opacity=p;el.style.transform='translateY('+((1-p)*3)+'vh)';});
+  var any=0, w=items.map(function(_,i){var c=curWeight(i,t);if(c>any)any=c;return c;});
+  items.forEach(function(el,i){
+    var a=appear(i), p=ease((t-a)/0.55), b=back((t-a)/0.6);
+    el.style.opacity=(D.reveal==='highlight'?(1-0.5*any*(1-w[i])):1)*p;
+    el.style.transform='translateY('+((1-p)*3)+'vh) scale('+(0.96+0.04*b)+')';
+    var c=w[i];
+    if(D.card){el.style.borderColor='color-mix(in srgb, var(--accent) '+(c*100)+'%, var(--line))';
+      el.style.boxShadow='0 0 0 '+(c*.35)+'vmin color-mix(in srgb, var(--accent) 45%, transparent),0 2vmin 6vmin color-mix(in srgb, var(--accent) '+(c*22)+'%, var(--shadow))';}
+    else{el.style.fontWeight=c>0.5?'700':'';}
+    var x=values[i]; if(x){var k=ease((t-a)/1.0);x.el.textContent=fmt(x.n*k,x);}
+  });
+  if(lines.length&&D.steps.length){
+    var s=sentenceAt(t), cur=-1; D.at.forEach(function(a,i){if(a<=s)cur=i;});
+    var hot=cur>=0?D.steps[cur]:[], tOn=cur>=0?D.starts[D.at[cur]-1]:0, k=ease((t-tOn)/0.35);
+    lines.forEach(function(el,n){var on=hot.indexOf(n+1)>=0;
+      el.style.background=on?'color-mix(in srgb, var(--accent) '+(26*k)+'%, transparent)':'';
+      el.style.boxShadow=on?'inset '+(.25*k)+'em 0 0 var(--accent)':'';
+      el.style.opacity=hot.length&&!on?1-0.6*k:1;});
+  }
+  if(bar){var p=ease((t-0.1)/0.9);bar.style.width=(D.prog0+(D.prog1-D.prog0)*p)+'%';}
+  return 1;
+};
+})();
+</script>
+"""
+
+
+def motion_html(deck, scene, layout, total, starts):
+    """프레임 렌더링용 장면 HTML: 모든 항목을 그려 두고 render(t) 가 시각에 맞춰 움직인다.
+    starts 는 장면 안 문장 시작 시각(초)."""
+    page = slide_html(deck, scene, layout, {"visible": None, "current": set()}, total)
+    kind = layout["kind"]
+    style = layout.get("bulletStyle") or deck.get("bulletStyle") or "cards"
+    selector = {"bullets": ".cards>.card" if style == "cards" else "ul.points>li", "stats": ".stats>.stat",
+                "table": "tbody>tr"}.get(kind, ".__none")
+    data = {"starts": [round(s, 3) for s in starts], "at": layout.get("at", []),
+            "reveal": "highlight" if kind == "code" and layout["items"] else layout["reveal"],
+            "selector": selector, "card": kind in ("bullets", "stats") and (style == "cards" or kind == "stats"),
+            "steps": [item["lines"] for item in layout["items"]] if kind == "code" else [],
+            "prog0": 100.0 * (scene["index"] - 1) / total, "prog1": 100.0 * scene["index"] / total}
+    script = "<script>window.MOTION={};</script>".format(json.dumps(data)) + MOTION
+    return page.replace("</body></html>", script + "</body></html>")
+
+
+def motion_windows(layout, starts, length):
+    """움직임이 있는 구간 [(시작, 끝)]. 이 구간만 30fps 로 찍고, 나머지는 정지 화면을 늘려 쓴다."""
+    count = len(layout["items"])
+    windows = [(0.0, ENTER + (0.12 * count if layout["reveal"] == "none" else 0) + (COUNT if layout["kind"] == "stats" else 0))]
+    if layout["items"] and layout["reveal"] != "none" or layout["kind"] == "code" and layout["items"]:
+        extra = COUNT if layout["kind"] == "stats" else 0
+        for sentence in sorted(set(layout["at"])):
+            begin = starts[sentence - 1]
+            windows.append((begin, begin + STEP + extra))
+            # 강조가 꺼지는 시점(다음 항목 문장)은 위에서 함께 다룬다.
+    merged = []
+    for begin, end in sorted(windows):
+        begin, end = max(0.0, begin), min(length, end)
+        if merged and begin <= merged[-1][1] + 0.1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        elif end > begin:
+            merged.append((begin, end))
+    return merged

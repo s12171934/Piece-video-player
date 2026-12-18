@@ -6,6 +6,7 @@
   make_video.py scenes.json --folder DIR --output 이름.mp4 --size 1280x720 --speed 1.1 --device mps
   make_video.py scenes.json --engine supertonic --voice M1   TTS 엔진·목소리를 고른다
   make_video.py scenes.json --preview DIR    TTS·영상 없이 슬라이드 PNG 만 만든다(배치 확인용)
+  make_video.py scenes.json --render slides  단계마다 정지 슬라이드로 만든다(기본 frames: 움직이는 장면)
   make_video.py scenes.json --bgm auto       직접 합성한 배경음악을 깐다(auto|none|음악 파일)
 
 기본값은 보드 피스 설정($VIDEO_PLAYER_DATA/settings/modules/video-player/<key>)에서 읽는다.
@@ -28,6 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import slides  # noqa: E402  (같은 폴더의 슬라이드 모듈)
+import cdp  # noqa: E402  (헤드리스 Chrome 조작, 프레임 렌더링)
 
 SKILL_NAME = "video-player-generate"
 MODULE_ID = "video-player"
@@ -49,6 +51,8 @@ BGM_VOLUME = 0.30  # 배경음악 기본 음량(내레이션이 나올 때는 �
 BGM_FADE_IN, BGM_FADE_OUT = 2.0, 3.0
 STEP_FADE = 0.35  # 단계(요점 등장·강조)가 바뀔 때 교차 페이드(초)
 SCENE_FADE = 0.3  # 장면 처음·끝에 배경색으로 페이드(장면 전환)
+RENDERS = ("frames", "slides")
+PARALLEL_BROWSERS = 4
 TIMELINE_VERSION = 2  # crates/video-player/src/protocol.rs 의 TIMELINE_VERSION
 # crates/video-player/src/config.rs 의 TTS_ENGINES 와 같다. (이름, 진행 표시)
 TTS_ENGINES = [("melotts", "MeloTTS KR"), ("supertonic", "Supertonic 3"),
@@ -610,6 +614,78 @@ def render_scene_slides(ffmpeg, scene, voice, voice_length, cues, starts, pictur
     return encode_scene(ffmpeg, inputs, graph, len(pictures), length, clip, scene, total)
 
 
+def frame_plan(windows, length):
+    """[(찍을 시각, 화면에 머무는 시간)]. 움직이는 구간은 1/FPS 마다, 그 사이는 한 장을 늘려 쓴다."""
+    plan, cursor, step = [], 0.0, 1.0 / FPS
+    for begin, end in windows:
+        if begin > cursor + 1e-6:
+            plan.append((cursor, begin - cursor))
+            cursor = begin
+        count = max(1, int(round((end - cursor) * FPS)))
+        plan += [(cursor + k * step, step) for k in range(count)]
+        cursor += count * step
+    if length > cursor + 1e-6:
+        plan.append((cursor, length - cursor))
+    return plan
+
+
+def capture_frames(browser, deck, jobs, size, total, work):
+    """jobs: [(scene, 장면 안 문장 시작 시각, 장면 길이)] → {장면 번호: [(JPEG, 머무는 시간)]}.
+    브라우저 PARALLEL_BROWSERS 개가 장면을 나눠 찍는다."""
+    from concurrent.futures import ThreadPoolExecutor
+    lanes = [jobs[n::PARALLEL_BROWSERS] for n in range(PARALLEL_BROWSERS)]
+    result = {}
+
+    def lane(group):
+        if not group:
+            return
+        with cdp.Browser(browser, size) as tab:
+            for scene, starts, length in group:
+                folder = work / "frames_{:02d}".format(scene["index"])
+                folder.mkdir()
+                page = folder / "scene.html"
+                page.write_text(slides.motion_html(deck, scene, scene["layout"], total, starts), encoding="utf-8")
+                tab.open(page.as_uri())
+                plan = frame_plan(slides.motion_windows(scene["layout"], starts, length), length)
+                shots = []
+                for number, (moment, hold) in enumerate(plan):
+                    out = folder / "f_{:05d}.jpg".format(number)
+                    tab.evaluate("render({:.4f})".format(moment))
+                    tab.shot(str(out))
+                    shots.append((out, hold))
+                result[scene["index"]] = shots
+                log("[2/4] 장면 {}/{} 프레임: {}장(움직임 {:.1f}초 / 장면 {:.1f}초)".format(
+                    scene["index"], total, len(shots), sum(h for _, h in shots if h < 0.05), length))
+
+    with ThreadPoolExecutor(max_workers=PARALLEL_BROWSERS) as pool:
+        for future in [pool.submit(lane, group) for group in lanes]:
+            try:
+                future.result()
+            except cdp.CdpError as error:
+                raise Failure("프레임 렌더링 실패: {}".format(error))
+    return result
+
+
+def render_scene_frames(ffmpeg, scene, voice, length, cues, shots, work, size, total):
+    """찍은 프레임(정지 구간은 한 장을 늘림)을 30fps 영상으로 잇고 자막·음성을 얹는다."""
+    index = scene["index"]
+    srt = work / "scene_{:02d}.srt".format(index)
+    write_srt(srt, cues)
+    listing = work / "frames_{:02d}.txt".format(index)
+    lines = []
+    for path, hold in shots:
+        lines += [concat_list_entry(path), "duration {:.5f}".format(hold)]
+    lines.append(concat_list_entry(shots[-1][0]))  # concat 은 마지막 장의 길이를 쓰지 않으므로 한 번 더
+    listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    width, height = size
+    color = scene["background"].replace("#", "0x")
+    inputs = ["-f", "concat", "-safe", "0", "-i", str(listing), "-i", str(voice)]
+    graph = ["[0:v]fps={fps},scale={w}:{h},setsar=1,fade=t=out:st={o:.3f}:d={f}:c={c},{s},format=yuv420p[v]".format(
+        fps=FPS, w=width, h=height, o=max(0.0, length - SCENE_FADE), f=SCENE_FADE, c=color, s=subtitle_filter(srt, size))]
+    clip = work / "clip_{:02d}.mp4".format(index)
+    return encode_scene(ffmpeg, inputs, graph, 1, length, clip, scene, total)
+
+
 def concat_list_entry(path):
     return "file '{}'".format(str(path).replace("'", "'\\''"))
 
@@ -621,8 +697,13 @@ def make_video(args):
     browser = slides.find_browser()
     if args.preview:
         return preview(args, deck, scenes, browser, data)
+    render_mode = args.render or spec.get("render") or "frames"
+    if render_mode not in RENDERS:
+        raise Failure("render 는 {} 중 하나여야 합니다: {}".format("·".join(RENDERS), render_mode))
     if browser is None and slides.uses_slides(deck, [s["layout"] for s in scenes]):
         raise Failure(NO_BROWSER)
+    if browser is None:
+        render_mode = "slides"
 
     folder_value = args.folder or read_setting(data, "folder")
     if not folder_value:
@@ -658,6 +739,7 @@ def make_video(args):
         raise Failure("같은 이름의 폴더가 있습니다: {}".format(target))
     ffmpeg, ffprobe = find_tools()
     warnings = image_warnings(ffprobe, scenes, size)
+    log("렌더링: {}".format("프레임(움직이는 장면, 변화 구간만 30fps)" if render_mode == "frames" else "슬라이드(단계별 정지 화면)"))
     log("데이터 폴더: {}\nffmpeg: {}\nTTS 엔진: {}{}\n슬라이드: {}\n출력: {} ({}x{})".format(
         data, ffmpeg, engine, " (목소리 {})".format(voice) if voice else "",
         browser or "브라우저 없음 — 단순 슬라이드(제목·이미지)", target, size[0], size[1]))
@@ -666,15 +748,24 @@ def make_video(args):
     part = target.with_name(".{}.part.mp4".format(target.name))
     timeline_part = target.with_name(".{}.timeline.json.part".format(target.name))
     try:
-        pictures = draw_slides(browser, deck, scenes, size, work) if browser else None
+        frames = render_mode == "frames"
+        pictures = draw_slides(browser, deck, scenes, size, work) if browser and not frames else None
         voices = synthesize(scenes, work, data, tts_options, ffmpeg, ffprobe)
-        clips, scene_script = [], []
+        timing = []
         for scene, (voice_file, sentences, lengths) in zip(scenes, voices):
             voice_length = duration_of(ffprobe, voice_file)
-            starts = sentence_starts(lengths, LEAD)
+            timing.append((voice_length, sentence_starts(lengths, LEAD)))
+        shots = capture_frames(browser, deck, [(scene, starts, LEAD + length + TAIL)
+                                               for scene, (length, starts) in zip(scenes, timing)],
+                               size, len(scenes), work) if frames else None
+        clips, scene_script = [], []
+        for scene, (voice_file, sentences, lengths), (voice_length, starts) in zip(scenes, voices, timing):
             shown = scene["captions"] or sentences
             cues = subtitle_cues(shown, starts, LEAD + voice_length)
-            if pictures:
+            if shots:
+                clips.append(render_scene_frames(ffmpeg, scene, voice_file, LEAD + voice_length + TAIL, cues,
+                                                 shots[scene["index"]], work, size, len(scenes)))
+            elif pictures:
                 clips.append(render_scene_slides(ffmpeg, scene, voice_file, voice_length, cues, starts,
                                                  pictures[scene["index"]], work, size, len(scenes)))
             else:
@@ -737,6 +828,7 @@ def make_video(args):
         "size": "{}x{}".format(*size),
         "engine": engine,
         "voice": voice,
+        "render": render_mode,
         "bgm": None if not bgm else ("auto" if bgm[0] == "auto" else str(bgm[0])),
         "warnings": warnings,
         "chapters": timeline_doc["chapters"],
@@ -824,6 +916,7 @@ def main():
         "|".join(name for name, _ in TTS_ENGINES)))
     parser.add_argument("--voice", help="목소리 이름(기본: 설정 ttsVoice, 비우면 엔진 기본 목소리). "
                         "목록: <엔진 python> tts.py --engine <이름> --list-voices")
+    parser.add_argument("--render", choices=RENDERS, help="frames(기본, 움직이는 장면) | slides(단계별 정지 슬라이드)")
     parser.add_argument("--bgm", help="배경음악 auto(직접 합성 루프)|none|음악 파일(기본: 장면 JSON 의 bgm, 없으면 none)")
     parser.add_argument("--force", action="store_true", help="같은 이름의 영상·타임라인을 덮어쓴다")
     parser.add_argument("--keep-work", action="store_true", help="중간 파일(음성·장면 클립·자막·슬라이드)을 남긴다")
