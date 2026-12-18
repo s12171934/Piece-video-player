@@ -6,6 +6,7 @@
   make_video.py scenes.json --folder DIR --output 이름.mp4 --size 1280x720 --speed 1.1 --device mps
   make_video.py scenes.json --engine supertonic --voice M1   TTS 엔진·목소리를 고른다
   make_video.py scenes.json --preview DIR    TTS·영상 없이 슬라이드 PNG 만 만든다(배치 확인용)
+  make_video.py scenes.json --bgm auto       직접 합성한 배경음악을 깐다(auto|none|음악 파일)
 
 기본값은 보드 피스 설정($VIDEO_PLAYER_DATA/settings/modules/video-player/<key>)에서 읽는다.
 진행 상황은 stderr, 끝나면 결과 JSON 을 stdout 에 출력한다. 시스템 python3(3.9) 표준 라이브러리만 쓴다.
@@ -43,6 +44,9 @@ EDGE = 0.05  # 문장 앞뒤 무음을 자르고 남기는 여유(초)
 TRIM_FILTER = ("silenceremove=start_periods=1:start_threshold=-50dB:start_silence={0},areverse,"
                "silenceremove=start_periods=1:start_threshold=-50dB:start_silence={0},areverse").format(EDGE)
 DEFAULT_BACKGROUND = "#1E2A44"
+SUBTITLE_MAX = 66  # 자막 한 덩어리 최대 글자 수(1920 폭 기준 두 줄). 이보다 긴 문장만 나눈다
+BGM_VOLUME = 0.30  # 배경음악 기본 음량(내레이션이 나올 때는 덕킹으로 더 줄어든다)
+BGM_FADE_IN, BGM_FADE_OUT = 2.0, 3.0
 TIMELINE_VERSION = 2  # crates/video-player/src/protocol.rs 의 TIMELINE_VERSION
 # crates/video-player/src/config.rs 의 TTS_ENGINES 와 같다. (이름, 진행 표시)
 TTS_ENGINES = [("melotts", "MeloTTS KR"), ("supertonic", "Supertonic 3"),
@@ -249,10 +253,45 @@ def load_scenes(path):
         if not isinstance(color, str) or not COLOR.match(color):
             raise Failure("{}.background 는 #RRGGBB 형식이어야 합니다: {}".format(where, color))
         section = str(raw.get("section") or "").strip() or None
-        layout = slide_check(slides.parse_layout, raw, where, len(narration_sentences(narration)))
-        scenes.append({"index": index, "heading": heading, "narration": narration,
+        count = len(narration_sentences(narration))
+        layout = slide_check(slides.parse_layout, raw, where, count)
+        captions = parse_captions(raw.get("captions"), where, count)
+        scenes.append({"index": index, "heading": heading, "narration": narration, "captions": captions,
                        "image": image, "section": section, "background": color, "layout": layout})
     return spec, deck, scenes
+
+
+def parse_captions(value, where, count):
+    """자막 표기(선택). 내레이션은 읽는 대로("십이월 십오일", "에이아이") 쓰고, 자막·스크립트에는
+    숫자·영문을 섞은 표기("12월 15일", "AI")를 보이게 한다. 내레이션 문장 수와 같은 개수여야 한다."""
+    if value is None:
+        return None
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() and "\n" not in v for v in value):
+        raise Failure("{}.captions 는 한 줄 문자열 배열이어야 합니다.".format(where))
+    if len(value) != count:
+        raise Failure("{}.captions 는 내레이션 문장 수({}개)와 같아야 합니다: {}개".format(where, count, len(value)))
+    return [" ".join(v.split()) for v in value]
+
+
+def parse_bgm(value, base):
+    """배경음악: none(기본) | auto(직접 합성 루프) | 음악 파일 경로(장면 JSON 기준). 객체면 {"src", "volume"}."""
+    volume = BGM_VOLUME
+    if isinstance(value, dict):
+        try:
+            volume = float(value.get("volume", BGM_VOLUME))
+        except (TypeError, ValueError):
+            volume = -1
+        if not 0 < volume <= 1:
+            raise Failure("bgm.volume 은 0 초과 1 이하 숫자여야 합니다: {}".format(value.get("volume")))
+        value = value.get("src", "auto")
+    if value in (None, False, "", "none"):
+        return None
+    if value in (True, "auto"):
+        return ("auto", volume)
+    path = (base / str(value)).expanduser().resolve()
+    if not path.is_file():
+        raise Failure("배경음악 파일이 없습니다: {}".format(path))
+    return (path, volume)
 
 
 def output_name(value):
@@ -285,10 +324,14 @@ def narration_sentences(narration):
 
 
 def split_long(sentence):
-    """긴 문장은 쉼표나 공백에서 나눠 자막 두 줄을 넘지 않게 한다."""
+    """자막은 문장을 통째로 보인다(두 줄까지는 libass 가 줄을 바꾼다). 두 줄을 넘는 문장만
+    가운데에 가까운 쉼표, 없으면 공백에서 나눈다(문장 중간에서 자막이 바뀌면 읽기 어렵다)."""
     pieces = []
-    while len(sentence) > 42:
-        cut = max(sentence.rfind(", ", 0, 36), sentence.rfind(" ", 0, 32))
+    while len(sentence) > SUBTITLE_MAX:
+        half = min(len(sentence) // 2 + 8, SUBTITLE_MAX - 4)
+        cut = sentence.rfind(", ", 0, half)
+        if cut < len(sentence) // 3:
+            cut = sentence.rfind(" ", 0, half)
         if cut < 12:
             break
         pieces.append(sentence[: cut + 1].strip())
@@ -591,6 +634,7 @@ def make_video(args):
             log("[설정] ttsVoice '{}' 는 {} 엔진 목소리가 아니어서 기본 목소리를 씁니다.".format(voice, engine))
             voice = ""
     tts_options = (engine, voice, speed, device)
+    bgm = parse_bgm(args.bgm if args.bgm is not None else spec.get("bgm"), scenes_path.parent)
     name = output_name(args.output or spec.get("output") or scenes_path.stem)
     title = str(spec.get("title") or Path(name).stem)
 
@@ -603,6 +647,7 @@ def make_video(args):
     if target.is_dir():
         raise Failure("같은 이름의 폴더가 있습니다: {}".format(target))
     ffmpeg, ffprobe = find_tools()
+    warnings = image_warnings(ffprobe, scenes, size)
     log("데이터 폴더: {}\nffmpeg: {}\nTTS 엔진: {}{}\n슬라이드: {}\n출력: {} ({}x{})".format(
         data, ffmpeg, engine, " (목소리 {})".format(voice) if voice else "",
         browser or "브라우저 없음 — 단순 슬라이드(제목·이미지)", target, size[0], size[1]))
@@ -617,13 +662,14 @@ def make_video(args):
         for scene, (voice_file, sentences, lengths) in zip(scenes, voices):
             voice_length = duration_of(ffprobe, voice_file)
             starts = sentence_starts(lengths, LEAD)
-            cues = subtitle_cues(sentences, starts, LEAD + voice_length)
+            shown = scene["captions"] or sentences
+            cues = subtitle_cues(shown, starts, LEAD + voice_length)
             if pictures:
                 clips.append(render_scene_slides(ffmpeg, scene, voice_file, voice_length, cues, starts,
                                                  pictures[scene["index"]], work, size, len(scenes)))
             else:
                 clips.append(render_scene(ffmpeg, scene, voice_file, voice_length, cues, work, size, len(scenes)))
-            scene_script.append(list(zip(starts, sentences)))
+            scene_script.append(list(zip(starts, shown)))
         durations = [duration_of(ffprobe, c) for c in clips]
         chapters = table_of_contents(scenes, durations)
         script = script_timeline(scene_script, durations)
@@ -634,9 +680,27 @@ def make_video(args):
         metadata = work / "chapters.txt"
         write_ffmetadata(metadata, title, chapters)
         target.parent.mkdir(parents=True, exist_ok=True)
-        run([ffmpeg, "-hide_banner", "-y", "-nostdin", "-f", "concat", "-safe", "0", "-i", str(concat),
-             "-i", str(metadata), "-map", "0", "-map_metadata", "1", "-map_chapters", "1",
-             "-c", "copy", "-movflags", "+faststart", "-f", "mp4", str(part)], "영상 합치기")
+        if bgm:
+            source, volume = bgm
+            if source == "auto":
+                source = work / "bgm-loop.wav"
+                run([sys.executable, str(Path(__file__).resolve().parent / "bgm.py"), str(source)], "배경음악 합성")
+            length = sum(durations)
+            log("배경음악: {} (음량 {}, 내레이션 덕킹)".format("직접 합성 루프" if bgm[0] == "auto" else source, volume))
+            # 음악은 영상 길이만큼 반복하고 앞뒤 페이드. 내레이션이 나오면 사이드체인으로 줄인다.
+            graph = ("[0:a]asplit=2[nar][sc];[1:a]aresample=48000,volume={v},afade=t=in:d={fi},"
+                     "afade=t=out:st={fo:.3f}:d={fd}[bg];[bg][sc]sidechaincompress=threshold=0.03:ratio=6:"
+                     "attack=40:release=600[bgd];[nar][bgd]amix=inputs=2:duration=first:normalize=0[a]").format(
+                v=volume, fi=BGM_FADE_IN, fo=max(0.0, length - BGM_FADE_OUT), fd=BGM_FADE_OUT)
+            run([ffmpeg, "-hide_banner", "-y", "-nostdin", "-f", "concat", "-safe", "0", "-i", str(concat),
+                 "-stream_loop", "-1", "-i", str(source), "-i", str(metadata),
+                 "-filter_complex", graph, "-map", "0:v", "-map", "[a]", "-map_metadata", "2", "-map_chapters", "2",
+                 "-t", "{:.3f}".format(length), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+                 "-movflags", "+faststart", "-f", "mp4", str(part)], "영상 합치기(배경음악)")
+        else:
+            run([ffmpeg, "-hide_banner", "-y", "-nostdin", "-f", "concat", "-safe", "0", "-i", str(concat),
+                 "-i", str(metadata), "-map", "0", "-map_metadata", "1", "-map_chapters", "1",
+                 "-c", "copy", "-movflags", "+faststart", "-f", "mp4", str(part)], "영상 합치기")
 
         log("[4/4] 타임라인 쓰기와 영상 옮기기")
         timeline_doc = {"version": TIMELINE_VERSION,
@@ -663,9 +727,45 @@ def make_video(args):
         "size": "{}x{}".format(*size),
         "engine": engine,
         "voice": voice,
+        "bgm": None if not bgm else ("auto" if bgm[0] == "auto" else str(bgm[0])),
+        "warnings": warnings,
         "chapters": timeline_doc["chapters"],
         "script": script,
     }
+
+
+def image_size(ffprobe, path):
+    try:
+        out = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                              "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=30).stdout
+        w, h = (int(n) for n in out.strip().split(",")[:2])
+        return w, h
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def image_warnings(ffprobe, scenes, size):
+    """이미지가 슬라이드에서 원본보다 크게(확대돼 흐리게) 보이면 경고한다.
+    본문 옆 이미지 상자는 화면 폭의 약 38%, 이미지만 있는 장면은 약 90% x 높이 60%."""
+    width, height = size
+    found = []
+    for scene in scenes:
+        if not scene["image"] or not ffprobe:
+            continue
+        dims = image_size(ffprobe, scene["image"])
+        if not dims:
+            continue
+        w, h = dims
+        with_body = bool(scene["layout"].get("kind"))
+        box_w, box_h = (width * 0.38, height * 0.6) if with_body else (width * 0.9, height * 0.6)
+        shown = min(box_w, box_h * w / float(h))
+        if w < shown * 0.95:
+            found.append("장면 {} 이미지 {}: 원본 폭 {}px 가 화면 표시 폭 약 {}px 보다 작아 흐리게 보입니다. "
+                         "더 큰 원본(기사 사진이면 큰 사이즈 URL)을 쓰세요.".format(
+                             scene["index"], scene["image"].name, w, int(shown)))
+    for message in found:
+        log("[경고] " + message)
+    return found
 
 
 NO_BROWSER = ("이 장면 JSON 은 본문 슬라이드(bullets·code·quote·table·html·subtitle·theme 등)를 써서 "
@@ -686,9 +786,13 @@ def preview(args, deck, scenes, browser, data):
     for path in stale:
         path.unlink()
     plan = draw_slides(browser, deck, scenes, size, folder)
+    try:
+        warnings = image_warnings(find_tools()[1], scenes, size)
+    except Failure:
+        warnings = []
     for path in folder.glob("slide_*.html"):
         path.unlink()
-    return {"preview": str(folder), "size": "{}x{}".format(*size),
+    return {"preview": str(folder), "size": "{}x{}".format(*size), "warnings": warnings,
             "slides": [{"scene": index, "sentence": sentence, "png": str(png)}
                        for index, steps in sorted(plan.items()) for sentence, png in steps]}
 
@@ -705,6 +809,7 @@ def main():
         "|".join(name for name, _ in TTS_ENGINES)))
     parser.add_argument("--voice", help="목소리 이름(기본: 설정 ttsVoice, 비우면 엔진 기본 목소리). "
                         "목록: <엔진 python> tts.py --engine <이름> --list-voices")
+    parser.add_argument("--bgm", help="배경음악 auto(직접 합성 루프)|none|음악 파일(기본: 장면 JSON 의 bgm, 없으면 none)")
     parser.add_argument("--force", action="store_true", help="같은 이름의 영상·타임라인을 덮어쓴다")
     parser.add_argument("--keep-work", action="store_true", help="중간 파일(음성·장면 클립·자막·슬라이드)을 남긴다")
     parser.add_argument("--preview", metavar="DIR", help="TTS·영상 없이 슬라이드 PNG(단계마다 한 장)만 DIR 에 만든다")
