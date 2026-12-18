@@ -47,6 +47,8 @@ DEFAULT_BACKGROUND = "#1E2A44"
 SUBTITLE_MAX = 66  # 자막 한 덩어리 최대 글자 수(1920 폭 기준 두 줄). 이보다 긴 문장만 나눈다
 BGM_VOLUME = 0.30  # 배경음악 기본 음량(내레이션이 나올 때는 덕킹으로 더 줄어든다)
 BGM_FADE_IN, BGM_FADE_OUT = 2.0, 3.0
+STEP_FADE = 0.35  # 단계(요점 등장·강조)가 바뀔 때 교차 페이드(초)
+SCENE_FADE = 0.3  # 장면 처음·끝에 배경색으로 페이드(장면 전환)
 TIMELINE_VERSION = 2  # crates/video-player/src/protocol.rs 의 TIMELINE_VERSION
 # crates/video-player/src/config.rs 의 TTS_ENGINES 와 같다. (이름, 진행 표시)
 TTS_ENGINES = [("melotts", "MeloTTS KR"), ("supertonic", "Supertonic 3"),
@@ -587,16 +589,24 @@ def render_scene_slides(ffmpeg, scene, voice, voice_length, cues, starts, pictur
     write_srt(srt, cues)
     clip = work / "clip_{:02d}.mp4".format(index)
     times = [0.0] + [starts[sentence - 1] for sentence, _ in pictures[1:]] + [length]
-    inputs, labels = [], []
-    for number, (_, picture) in enumerate(pictures):
-        inputs += ["-loop", "1", "-framerate", str(FPS), "-t", "{:.3f}".format(times[number + 1] - times[number]),
-                   "-i", str(picture)]
-        labels.append("[{}:v]".format(number))
     width, height = size
-    graph = ["{}concat=n={}:v=1:a=0,scale={}:{},setsar=1,{}[v]".format(
-        "".join(labels), len(labels), width, height, subtitle_filter(srt, size))]
+    inputs, graph = [], []
+    last = len(pictures) - 1
+    for number, (_, picture) in enumerate(pictures):
+        # 다음 단계와 STEP_FADE 만큼 겹치도록 마지막이 아닌 단계는 그만큼 길게 둔다.
+        span = times[number + 1] - times[number] + (STEP_FADE if number < last else 0)
+        inputs += ["-loop", "1", "-framerate", str(FPS), "-t", "{:.3f}".format(span), "-i", str(picture)]
+        graph.append("[{}:v]scale={}:{},setsar=1,fps={},format=yuv420p[p{}]".format(number, width, height, FPS, number))
+    current = "[p0]"
+    for number in range(1, len(pictures)):
+        # 새 단계는 그 문장이 시작될 때 나타나기 시작한다.
+        graph.append("{}[p{}]xfade=transition=fade:duration={}:offset={:.3f}[x{}]".format(
+            current, number, STEP_FADE, times[number], number))
+        current = "[x{}]".format(number)
+    color = scene["background"].replace("#", "0x")
+    graph.append("{}fade=t=in:st=0:d={f}:c={c},fade=t=out:st={o:.3f}:d={f}:c={c},{s},format=yuv420p[v]".format(
+        current, f=SCENE_FADE, c=color, o=max(0.0, length - SCENE_FADE), s=subtitle_filter(srt, size)))
     inputs += ["-i", str(voice)]
-    graph[0] = graph[0].replace("[v]", ",format=yuv420p[v]")
     return encode_scene(ffmpeg, inputs, graph, len(pictures), length, clip, scene, total)
 
 
@@ -746,7 +756,7 @@ def image_size(ffprobe, path):
 
 def image_warnings(ffprobe, scenes, size):
     """이미지가 슬라이드에서 원본보다 크게(확대돼 흐리게) 보이면 경고한다.
-    본문 옆 이미지 상자는 화면 폭의 약 38%, 이미지만 있는 장면은 약 90% x 높이 60%."""
+    본문 옆·표지 이미지 상자는 화면 폭의 약 41~46%, 이미지만 있는 장면은 약 90% x 높이 60%."""
     width, height = size
     found = []
     for scene in scenes:
@@ -756,8 +766,13 @@ def image_warnings(ffprobe, scenes, size):
         if not dims:
             continue
         w, h = dims
-        with_body = bool(scene["layout"].get("kind"))
-        box_w, box_h = (width * 0.38, height * 0.6) if with_body else (width * 0.9, height * 0.6)
+        layout = scene["layout"]
+        if layout.get("layout") == "cover":
+            box_w, box_h = width * 0.46, height * 0.68
+        elif layout.get("kind"):
+            box_w, box_h = width * 0.41, height * 0.6
+        else:
+            box_w, box_h = width * 0.9, height * 0.6
         shown = min(box_w, box_h * w / float(h))
         if w < shown * 0.95:
             found.append("장면 {} 이미지 {}: 원본 폭 {}px 가 화면 표시 폭 약 {}px 보다 작아 흐리게 보입니다. "

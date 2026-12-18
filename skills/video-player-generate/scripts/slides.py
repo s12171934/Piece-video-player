@@ -22,6 +22,7 @@ COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 BODY_KINDS = ("bullets", "code", "quote", "table", "html")
 REVEALS = ("none", "build", "highlight")
 LAYOUTS = ("auto", "cover")
+BULLET_STYLES = ("cards", "list")
 THEMES = ("auto", "dark", "light")
 MAX_ITEMS = 8
 PARALLEL = 4
@@ -133,13 +134,16 @@ def parse_deck(spec):
     css = spec.get("css")
     if css is not None and not isinstance(css, str):
         raise SlideError("css 는 문자열이어야 합니다.")
+    style = spec.get("bulletStyle", "cards")
+    if style not in BULLET_STYLES:
+        raise SlideError("bulletStyle 은 {} 중 하나여야 합니다: {}".format("·".join(BULLET_STYLES), style))
     flags = {}
     for key in ("pageNumbers", "progress"):
         value = spec.get(key, True)
         if not isinstance(value, bool):
             raise SlideError("{} 는 true·false 여야 합니다.".format(key))
         flags[key] = value
-    return {"theme": theme, "accent": accent, "css": css or "", "pageNumbers": flags["pageNumbers"],
+    return {"theme": theme, "accent": accent, "css": css or "", "bulletStyle": style, "pageNumbers": flags["pageNumbers"],
             "progress": flags["progress"], "fancy": any(k in spec for k in ("theme", "accent", "css"))}
 
 
@@ -154,7 +158,10 @@ def parse_layout(raw, where, sentence_count):
     reveal = raw.get("reveal", "none")
     if reveal not in REVEALS:
         raise SlideError("{}.reveal 은 {} 중 하나여야 합니다: {}".format(where, "·".join(REVEALS), reveal))
-    result = {"kind": kinds[0] if kinds else None, "layout": layout, "reveal": reveal, "items": [],
+    style = raw.get("bulletStyle")
+    if style is not None and style not in BULLET_STYLES:
+        raise SlideError("{}.bulletStyle 은 {} 중 하나여야 합니다: {}".format(where, "·".join(BULLET_STYLES), style))
+    result = {"kind": kinds[0] if kinds else None, "layout": layout, "reveal": reveal, "items": [], "bulletStyle": style,
               "subtitle": text(raw.get("subtitle"), where + ".subtitle", 120, required=False),
               "caption": text(raw.get("caption"), where + ".caption", 120, required=False)}
     kind = result["kind"]
@@ -277,9 +284,11 @@ def palette(deck, background):
     light = deck["theme"] == "light" or (deck["theme"] == "auto" and luminance(background) > 0.55)
     if light:
         return {"bg": background, "fg": "#1C1F26", "muted": "rgba(28,31,38,0.62)", "panel": "rgba(0,0,0,0.045)",
-                "line": "rgba(0,0,0,0.10)", "accent": deck["accent"] or "#2F6FEB", "codebg": "#1E2430"}
+                "line": "rgba(0,0,0,0.10)", "accent": deck["accent"] or "#2F6FEB", "codebg": "#1E2430",
+                "glow": "0.10", "card": "rgba(255,255,255,0.72)", "shadow": "rgba(20,30,60,0.10)"}
     return {"bg": background, "fg": "#FFFFFF", "muted": "rgba(255,255,255,0.66)", "panel": "rgba(255,255,255,0.07)",
-            "line": "rgba(255,255,255,0.14)", "accent": deck["accent"] or "#6CB4FF", "codebg": "rgba(0,0,0,0.32)"}
+            "line": "rgba(255,255,255,0.14)", "accent": deck["accent"] or "#6CB4FF", "codebg": "rgba(0,0,0,0.32)",
+            "glow": "0.30", "card": "rgba(255,255,255,0.06)", "shadow": "rgba(0,0,0,0.35)"}
 
 
 def inline(value):
@@ -292,8 +301,15 @@ def inline(value):
 CSS = """
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{width:100vw;height:100vh;overflow:hidden}
-body{background:radial-gradient(circle at 88% -10%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 46%),var(--bg);
- color:var(--fg);font-family:"Apple SD Gothic Neo","Pretendard","Noto Sans KR",sans-serif;-webkit-font-smoothing:antialiased}
+body{background:var(--bg);color:var(--fg);font-family:"Apple SD Gothic Neo","Pretendard","Noto Sans KR",sans-serif;-webkit-font-smoothing:antialiased}
+/* 배경: 강조색·보라·청록 오로라와 옅은 점 격자 */
+.aurora{position:absolute;inset:0;overflow:hidden;z-index:-1}
+.aurora i{position:absolute;border-radius:50%;filter:blur(9vmin);opacity:var(--glow)}
+.aurora i:nth-child(1){width:70vmin;height:70vmin;left:-14vmin;top:-26vmin;background:var(--accent)}
+.aurora i:nth-child(2){width:80vmin;height:60vmin;right:-18vmin;bottom:-20vmin;background:#A78BFA}
+.aurora i:nth-child(3){width:55vmin;height:45vmin;left:38vw;bottom:-24vmin;background:#2DD4BF;opacity:calc(var(--glow)*.7)}
+.aurora b{position:absolute;inset:0;background-image:radial-gradient(color-mix(in srgb, var(--fg) 12%, transparent) 1px, transparent 1.3px);
+ background-size:4.4vmin 4.4vmin;-webkit-mask-image:linear-gradient(180deg,transparent,#000 30%,#000 70%,transparent)}
 .top{position:absolute;left:5vw;right:5vw;top:3.6vh;display:flex;justify-content:space-between;align-items:center;
  font-size:2.6vmin;color:var(--muted);letter-spacing:.02em}
 .top .section{display:flex;align-items:center;gap:1vmin}
@@ -301,13 +317,16 @@ body{background:radial-gradient(circle at 88% -10%, color-mix(in srgb, var(--acc
 .page{font-variant-numeric:tabular-nums}
 .head{position:absolute;left:5vw;right:5vw;top:10vh}
 h1{font-size:calc(var(--hfit,1)*7vmin);font-weight:700;line-height:1.2;white-space:nowrap;overflow:hidden;letter-spacing:-.01em}
+.head h1:after{content:"";display:block;width:7vmin;height:.7vmin;border-radius:.35vmin;margin-top:1.4vh;
+ background:linear-gradient(90deg,var(--accent),#A78BFA)}
 .sub{margin-top:1.2vh;font-size:3.4vmin;color:var(--muted)}
 .body{position:absolute;left:5vw;right:5vw;top:calc(10vh + var(--headh));bottom:20vh;display:flex;gap:4vw;align-items:stretch;
  font-size:calc(var(--fit,1)*4.6vmin)}
 .body{--codearea:90vw}.body.split{--codearea:49vw}
 .main{flex:1 1 0;min-width:0;display:flex;flex-direction:column;justify-content:center;overflow:hidden}
-.side{flex:0 0 42%;display:flex;flex-direction:column;justify-content:center;align-items:center;min-height:0}
-.side img,.only img{max-width:100%;max-height:100%;object-fit:contain;border-radius:1.2vmin;box-shadow:0 1.5vmin 4vmin rgba(0,0,0,.28)}
+.side{flex:0 0 46%;display:flex;flex-direction:column;justify-content:center;align-items:center;min-height:0}
+.side img,.only img{max-width:100%;max-height:100%;object-fit:contain;border-radius:1.6vmin;border:.25vmin solid var(--line);
+ box-shadow:0 2vmin 6vmin var(--shadow),0 0 0 .6vmin color-mix(in srgb, var(--accent) 10%, transparent)}
 .only{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:0}
 .only img{flex:1 1 auto;min-height:0}
 .caption{margin-top:1.4vh;font-size:.62em;color:var(--muted);text-align:center}
@@ -316,6 +335,19 @@ ul.points>li{display:flex;gap:.7em;align-items:baseline;line-height:1.35;transit
 ul.points>li:before{content:"";flex:0 0 .42em;height:.42em;border-radius:.12em;background:var(--accent);transform:translateY(-.12em)}
 ul.points li ul{list-style:none;margin-top:.35em;font-size:.78em;color:var(--muted);display:flex;flex-direction:column;gap:.25em}
 ul.points li ul li:before{content:"– "}
+/* 요점 카드: 화면 폭을 나눠 채운다 */
+.cards{display:grid;grid-template-columns:repeat(var(--cols),minmax(0,1fr));gap:2.2vmin;align-content:center}
+.cards>.card{position:relative;background:var(--card);border:.2vmin solid var(--line);border-radius:2vmin;
+ padding:1.1em 1.2em 1.1em 1.3em;line-height:1.35;word-break:keep-all;box-shadow:0 1.6vmin 4vmin var(--shadow);overflow:hidden;
+ display:flex;gap:.75em;align-items:flex-start}
+.cards>.card .no{flex:0 0 auto;min-width:1.7em;height:1.7em;border-radius:.5em;display:flex;align-items:center;justify-content:center;
+ font-size:.72em;font-weight:800;color:var(--bg);background:linear-gradient(135deg,var(--accent),#A78BFA)}
+.cards>.card .txt{min-width:0}
+.cards>.card ul{list-style:none;margin-top:.4em;font-size:.76em;color:var(--muted);display:flex;flex-direction:column;gap:.2em}
+.cards>.card ul li:before{content:"– "}
+.cards>.card.current{border-color:var(--accent);font-weight:700;
+ box-shadow:0 0 0 .35vmin color-mix(in srgb, var(--accent) 45%, transparent),0 2vmin 6vmin color-mix(in srgb, var(--accent) 22%, transparent)}
+.cards>.card.current:after{content:"";position:absolute;left:0;top:0;bottom:0;width:.6vmin;background:var(--accent)}
 .dim{opacity:.38}
 .hidden{visibility:hidden}
 .current{color:var(--fg)}
@@ -330,8 +362,12 @@ pre .ln{display:block;padding:0 1.2em;white-space:pre}
 pre .ln i{display:inline-block;width:2.4em;color:rgba(255,255,255,.3);font-style:normal;text-align:right;margin-right:1.2em;user-select:none}
 pre .ln.current{color:#FFFFFF;background:color-mix(in srgb, var(--accent) 26%, transparent);box-shadow:inset .25em 0 0 var(--accent)}
 pre .ln.dim{opacity:.4}
+.quotebox{background:var(--card);border:.2vmin solid var(--line);border-radius:2.4vmin;padding:2.4em 3vw;
+ box-shadow:0 2vmin 6vmin var(--shadow);position:relative}
+.quotebox:before{content:"“";position:absolute;left:2vw;top:-.25em;font-size:3.4em;font-weight:900;color:var(--accent);opacity:.5}
 blockquote{border-left:.5vmin solid var(--accent);padding-left:3vw;font-size:1.3em;line-height:1.45;font-weight:600}
 .cite{margin-top:1em;padding-left:3vw;font-size:.7em;color:var(--muted)}
+.tablebox{background:var(--card);border:.2vmin solid var(--line);border-radius:2vmin;padding:.6em 1em;box-shadow:0 2vmin 6vmin var(--shadow)}
 table{border-collapse:collapse;width:100%;font-size:.9em}
 th{text-align:left;color:var(--muted);font-weight:600;font-size:.82em;padding:.5em .8em;border-bottom:2px solid var(--accent)}
 td{padding:.55em .8em;border-bottom:1px solid var(--line)}
@@ -340,12 +376,18 @@ tr.current td{background:color-mix(in srgb, var(--accent) 18%, transparent);font
 .cover .kicker{font-size:2.8vmin;color:var(--accent);font-weight:700;letter-spacing:.04em;margin-bottom:2vh}
 .cover h1{font-size:calc(var(--hfit,1)*10.5vmin)}
 .cover .sub{font-size:4.2vmin;margin-top:2.2vh}
-.cover .rule{width:10vmin;height:.8vmin;border-radius:.4vmin;background:var(--accent);margin-top:4vh}
+.cover .rule{width:10vmin;height:.8vmin;border-radius:.4vmin;background:linear-gradient(90deg,var(--accent),#A78BFA);margin-top:4vh}
+.cover.withimg{right:auto;width:42vw}
+.coverimg{position:absolute;right:5vw;top:12vh;bottom:20vh;width:46vw;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.coverimg img{max-width:100%;max-height:100%;object-fit:contain;border-radius:1.6vmin;border:.25vmin solid var(--line);
+ box-shadow:0 2vmin 6vmin var(--shadow),0 0 0 .6vmin color-mix(in srgb, var(--accent) 10%, transparent)}
 .progress{position:absolute;left:0;bottom:0;height:.7vh;background:var(--accent);opacity:.85}
 @media (orientation:portrait){
  .top{top:3vh}.head{top:8vh}h1{white-space:normal}
  .body{flex-direction:column-reverse;top:calc(8vh + var(--headh));bottom:17vh;font-size:calc(var(--fit,1)*5vmin)}
  .side{flex:0 0 38%;margin-bottom:2vh}.body.split{--codearea:90vw}
+ .cards{grid-template-columns:minmax(0,1fr)}
+ .cover.withimg{right:8vw;width:auto;bottom:50vh}.coverimg{left:8vw;right:8vw;width:auto;top:52vh;bottom:14vh}
  .cover h1{font-size:calc(var(--hfit,1)*10vmin)}
 }
 """
@@ -382,8 +424,27 @@ def item_class(number, state, extra=""):
     return ' class="{}"'.format(" ".join(classes)) if classes else ""
 
 
-def body_markup(scene, layout, state):
+def card_columns(items, split):
+    """카드 열 수. 이미지 옆이거나 1개면 1열. 3개는 짧으면(16자 이하) 3열, 그 밖에는 요점이 짧으면(28자 이하) 2열,
+    길면 1열(좁은 카드에서 줄이 여러 번 꺾이지 않게)."""
+    count = len(items)
+    longest = max(len(re.sub(r"\*\*|`", "", item["text"])) for item in items)
+    if split or count == 1:
+        return 1
+    if count == 3 and longest <= 16:
+        return 3
+    return 2 if longest <= 28 else 1
+
+
+def body_markup(scene, layout, state, style="cards", split=False):
     kind = layout["kind"]
+    if kind == "bullets" and style == "cards":
+        parts = []
+        for number, item in enumerate(layout["items"]):
+            sub = "".join("<li>{}</li>".format(inline(s)) for s in item["sub"])
+            parts.append('<div{}><span class="no">{}</span><div class="txt">{}{}</div></div>'.format(
+                item_class(number, state, "card"), number + 1, inline(item["text"]), "<ul>{}</ul>".format(sub) if sub else ""))
+        return '<div class="cards" style="--cols:{}">{}</div>'.format(card_columns(layout["items"], split), "".join(parts))
     if kind == "bullets":
         parts = []
         for number, item in enumerate(layout["items"]):
@@ -410,13 +471,13 @@ def body_markup(scene, layout, state):
             bar, longest, "".join(lines))
     if kind == "quote":
         cite = '<div class="cite">— {}</div>'.format(inline(layout["cite"])) if layout["cite"] else ""
-        return "<blockquote>{}</blockquote>{}".format(inline(layout["quote"]), cite)
+        return '<div class="quotebox"><blockquote>{}</blockquote>{}</div>'.format(inline(layout["quote"]), cite)
     if kind == "table":
         table = layout["table"]
         head = "".join("<th>{}</th>".format(inline(c)) for c in table["columns"])
         rows = "".join("<tr{}>{}</tr>".format(item_class(n, state), "".join("<td>{}</td>".format(inline(c)) for c in row))
                        for n, row in enumerate(table["rows"]))
-        return "<table>{}<tbody>{}</tbody></table>".format("<thead><tr>{}</tr></thead>".format(head) if head else "", rows)
+        return '<div class="tablebox"><table>{}<tbody>{}</tbody></table></div>'.format("<thead><tr>{}</tr></thead>".format(head) if head else "", rows)
     if kind == "html":
         return '<div class="custom">{}</div>'.format(layout["html"])
     return ""
@@ -433,13 +494,17 @@ def slide_html(deck, scene, layout, state, total):
     image = '<img src="{}">'.format(scene["image"].as_uri()) if scene["image"] else ""
     caption = '<div class="caption">{}</div>'.format(inline(layout["caption"])) if layout["caption"] else ""
     subtitle = '<div class="sub">{}</div>'.format(inline(layout["subtitle"])) if layout["subtitle"] else ""
-    body = body_markup(scene, layout, state)
+    style = layout.get("bulletStyle") or deck.get("bulletStyle") or "cards"
+    body = body_markup(scene, layout, state, style, split=bool(image))
     if layout["layout"] == "cover" or (not body and not image):
         kicker = '<div class="kicker">{}</div>'.format(html.escape(scene["section"])) if scene["section"] else ""
         top = '<div class="top"><div></div><div class="page">{}</div></div>'.format(
             "{} / {}".format(scene["index"], total) if deck["pageNumbers"] else "")
-        content = '<div class="cover">{}<h1>{}</h1>{}<div class="rule"></div></div>'.format(
-            kicker, html.escape(scene["heading"]), subtitle)
+        # 표지에 이미지가 있으면 제목은 왼쪽, 사진은 오른쪽(세로 영상은 아래).
+        content = '<div class="cover{}">{}<h1>{}</h1>{}<div class="rule"></div></div>'.format(
+            " withimg" if image else "", kicker, html.escape(scene["heading"]), subtitle)
+        if image:
+            content += '<div class="coverimg">{}{}</div>'.format(image, caption)
     else:
         split = False
         if body and image:
@@ -452,4 +517,5 @@ def slide_html(deck, scene, layout, state, total):
         content = '<div class="head"><h1>{}</h1>{}</div><div class="body{}">{}</div>'.format(
             html.escape(scene["heading"]), subtitle, " split" if split else "", inner)
     return ('<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>:root{{{}}}{}{}</style></head>'
-            '<body>{}{}{}{}</body></html>').format(variables, CSS, deck["css"], top, content, progress, FIT)
+            '<body><div class="aurora"><i></i><i></i><i></i><b></b></div>{}{}{}{}</body></html>').format(
+                variables, CSS, deck["css"], top, content, progress, FIT)
